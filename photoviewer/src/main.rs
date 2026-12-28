@@ -55,7 +55,6 @@ const SKIP_DIRS: &[&str] = &[
 // 2 — упрощённый китайский.
 #[derive(Clone)]
 struct Strings {
-    app_title: &'static str,
     searching: &'static str,
     scan_done: &'static str,
     total_photos: &'static str,
@@ -112,7 +111,7 @@ impl Strings {
     fn for_lang(lang: usize) -> Self {
         match lang {
             1 => Self {
-                app_title: "Photo",
+
                 searching: "Searching photos… found: {}",
                 scan_done: "Search complete. Photos found: {}",
                 total_photos: "Total photos: {}",
@@ -163,7 +162,7 @@ impl Strings {
                 units: ["B", "KB", "MB", "GB"],
             },
             2 => Self {
-                app_title: "照片",
+
                 searching: "正在搜索照片… 已找到：{}",
                 scan_done: "搜索完成。找到照片：{}",
                 total_photos: "照片总数：{}",
@@ -214,7 +213,7 @@ impl Strings {
                 units: ["B", "KB", "MB", "GB"],
             },
             _ => Self {
-                app_title: "Фото",
+
                 searching: "Поиск фото… найдено: {}",
                 scan_done: "Поиск завершён. Найдено фото: {}",
                 total_photos: "Всего фото: {}",
@@ -868,11 +867,186 @@ impl PhotoApp {
         )
     }
 
+    // Кнопка-иконка: символ без текста, с подсказкой при наведении.
+    fn icon_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> egui::Response {
+        let stroke =
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
+        ui.add(
+            egui::Button::new(
+                egui::RichText::new(glyph)
+                    .color(egui::Color32::WHITE)
+                    .size(16.0),
+            )
+            .frame(true)
+            .corner_radius(egui::CornerRadius::ZERO)
+            .stroke(stroke)
+            .min_size(egui::vec2(34.0, 26.0)),
+        )
+        .on_hover_text(tip)
+    }
+
+    // Кнопка с рисованной иконкой: тот же стиль, что в нижней панели —
+    // прямоугольник с тонкой рамкой. Возвращает ответ и центр для рисования.
+    fn icon_btn(ui: &mut egui::Ui, tip: &str) -> (egui::Response, egui::Pos2) {
+        let stroke =
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
+        let r = ui
+            .add(
+                egui::Button::new(egui::RichText::new(" ").size(16.0))
+                    .frame(true)
+                    .corner_radius(egui::CornerRadius::ZERO)
+                    .stroke(stroke)
+                    .min_size(egui::vec2(34.0, 26.0)),
+            )
+            .on_hover_text(tip);
+        let center = r.rect.center();
+        (r, center)
+    }
+
+    // Контур папки (без плюсика): размер ~18×14 вокруг центра.
+    fn draw_folder(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke) {
+        let p = |x: f32, y: f32| egui::pos2(c.x - 9.0 + x, c.y - 7.0 + y);
+        let pts = [
+            p(1.0, 13.0), // низ-лево
+            p(1.0, 1.0), // верх-лево (язычок)
+            p(6.0, 1.0), // конец язычка
+            p(8.0, 3.0), // скат к верхней кромке
+            p(17.0, 3.0), // верх-право
+            p(17.0, 13.0), // низ-право
+        ];
+        for pair in pts.windows(2) {
+            painter.line_segment([pair[0], pair[1]], w);
+        }
+        painter.line_segment([pts[0], pts[pts.len() - 1]], w); // дно
+    }
+
+    // Лупа (кружок с ручкой) с минусом или плюсом внутри — зум.
+    fn draw_zoom(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke, plus: bool) {
+        let center = egui::pos2(c.x - 1.5, c.y - 1.5);
+        let r = 4.5;
+        let steps = 24;
+        for i in 0..steps {
+            let a0 = 2.0 * std::f32::consts::PI * (i as f32) / (steps as f32);
+            let a1 = 2.0 * std::f32::consts::PI * ((i + 1) as f32) / (steps as f32);
+            painter.line_segment(
+                [
+                    center + egui::vec2(r * a0.cos(), r * a0.sin()),
+                    center + egui::vec2(r * a1.cos(), r * a1.sin()),
+                ],
+                w,
+            );
+        }
+        // Ручка.
+        painter.line_segment(
+            [center + egui::vec2(3.2, 3.2), center + egui::vec2(6.5, 6.5)],
+            w,
+        );
+        // Минус (а при plus — плюс).
+        painter.line_segment(
+            [egui::pos2(center.x - 2.5, center.y), egui::pos2(center.x + 2.5, center.y)],
+            w,
+        );
+        if plus {
+            painter.line_segment(
+                [egui::pos2(center.x, center.y - 2.5), egui::pos2(center.x, center.y + 2.5)],
+                w,
+            );
+        }
+    }
+
+    // «Вписать»: рамка-прямоугольник.
+    fn draw_fit(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke) {
+        let rect = egui::Rect::from_center_size(c, egui::vec2(14.0, 10.0));
+        painter.rect_stroke(rect, 0.0, w, egui::StrokeKind::Middle);
+    }
+
+    // «Слайд-шоу»: треугольник «play». color — для синего активного состояния.
+    fn draw_play(painter: &egui::Painter, c: egui::Pos2, color: egui::Color32) {
+        let w = egui::Stroke::new(1.6, color);
+        let pts = [
+            egui::pos2(c.x - 4.0, c.y - 6.0),
+            egui::pos2(c.x + 6.0, c.y),
+            egui::pos2(c.x - 4.0, c.y + 6.0),
+        ];
+        for i in 0..3 {
+            painter.line_segment([pts[i], pts[(i + 1) % 3]], w);
+        }
+    }
+
+    // «Во весь экран»: четыре стрелки, расходящиеся наружу по диагоналям.
+    fn draw_fullscreen(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke) {
+        let d = 6.5;
+        for &(sx, sy) in &[
+            (1.0f32, 1.0f32),
+            (-1.0, 1.0),
+            (1.0, -1.0),
+            (-1.0, -1.0),
+        ] {
+            let corner = egui::pos2(c.x + sx * d, c.y + sy * d);
+            let inner = egui::pos2(c.x + sx * (d - 4.0), c.y + sy * (d - 4.0));
+            painter.line_segment([inner, corner], w);
+            painter.line_segment([corner, egui::pos2(corner.x - sx * 3.5, corner.y)], w);
+            painter.line_segment([corner, egui::pos2(corner.x, corner.y - sy * 3.5)], w);
+        }
+    }
+
+    // «Инфо»: кружок с буквой «i» (точка сверху и чёрточка).
+    fn draw_info(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke, color: egui::Color32) {
+        let w = egui::Stroke::new(w.width, color);
+        let r = 7.0;
+        let steps = 28;
+        for i in 0..steps {
+            let a0 = 2.0 * std::f32::consts::PI * (i as f32) / (steps as f32);
+            let a1 = 2.0 * std::f32::consts::PI * ((i + 1) as f32) / (steps as f32);
+            painter.line_segment(
+                [
+                    c + egui::vec2(r * a0.cos(), r * a0.sin()),
+                    c + egui::vec2(r * a1.cos(), r * a1.sin()),
+                ],
+                w,
+            );
+        }
+        // Точка «i».
+        painter.line_segment(
+            [egui::pos2(c.x, c.y - 4.2), egui::pos2(c.x, c.y - 3.4)],
+            w,
+        );
+        // Чёрточка «i».
+        painter.line_segment([egui::pos2(c.x, c.y - 1.5), egui::pos2(c.x, c.y + 4.0)], w);
+    }
+
+    // Кнопка «папка с плюсом»: рисуется фигурами (линиями) в том же стиле,
+    // что и символьные иконки — белая обводка на прямоугольной кнопке.
+    fn folder_plus_button(ui: &mut egui::Ui, tip: &str) -> egui::Response {
+        let stroke =
+            egui::Stroke::new(1.0, ui.visuals().widgets.noninteractive.fg_stroke.color);
+        let btn = ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(" ")
+                        .color(egui::Color32::TRANSPARENT)
+                        .size(16.0),
+                )
+                .frame(true)
+                .corner_radius(egui::CornerRadius::ZERO)
+                .stroke(stroke)
+                .min_size(egui::vec2(34.0, 26.0)),
+            )
+            .on_hover_text(tip);
+
+        // Контур папки плюс маленький плюсик внутри.
+        let c = btn.rect.center();
+        let w = egui::Stroke::new(1.6, egui::Color32::WHITE);
+        Self::draw_folder(ui.painter(), c, w);
+        let p = |x: f32, y: f32| egui::pos2(c.x - 9.0 + x, c.y - 7.0 + y);
+        ui.painter().line_segment([p(6.0, 8.0), p(12.0, 8.0)], w);
+        ui.painter().line_segment([p(9.0, 5.0), p(9.0, 11.0)], w);
+        btn
+    }
+
     // Верхняя панель: только строка состояния.
     fn show_status_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(egui::RichText::new(self.strings.app_title).strong().color(ACCENT));
-            ui.separator();
             if self.scanning {
                 ui.spinner();
                 ui.label(tpl(self.strings.searching, self.photos.len()));
@@ -893,56 +1067,43 @@ impl PhotoApp {
                 }
                 ui.label(s);
             }
-            // Кнопка «Инфо» справа: открывает панель информации о фото.
-            // Активна, только когда открыто фото.
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let btn = ui.add_enabled(self.viewer.is_some(), egui::Button::new(self.strings.info));
-                if btn.clicked() {
-                    self.info_open = !self.info_open;
-                }
-            });
         });
     }
 
     // Нижняя панель: кнопки управления, язык и поиск.
     fn show_bottom_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            if Self::rect_button(ui, self.strings.refresh).clicked() {
+            // Иконки: обновить, добавить папку, копировать изображение.
+            if Self::icon_button(ui, "↻", self.strings.refresh).clicked() {
                 let ctx = ui.ctx().clone();
                 self.start_scan(None, ctx);
             }
-            if Self::rect_button(ui, self.strings.scan_all).clicked() {
-                let ctx = ui.ctx().clone();
-                self.scan_all_drives_with(ctx);
-            }
-            if Self::rect_button(ui, self.strings.add_folder).clicked() {
+            if Self::folder_plus_button(ui, self.strings.add_folder).clicked() {
                 let ctx = ui.ctx().clone();
                 self.add_folder_with(ctx);
             }
-            if Self::rect_button(ui, &tpl(self.strings.sort, self.strings.sorts[self.sort]))
-                .clicked()
-            {
-                self.sort = (self.sort + 1) % self.strings.sorts.len();
-                self.list_dirty = true;
-            }
-            if Self::rect_button(ui, self.strings.copy_image)
-                .on_hover_text(self.strings.copy_image_tip)
-                .clicked()
-            {
+            if Self::icon_button(ui, "⧉", self.strings.copy_image_tip).clicked() {
                 self.copy_current_image();
             }
-            // Кнопка языка и текущий язык рядом с ней.
+            // Язык — остаётся текстом (как и сортировка).
             if Self::rect_button(ui, self.strings.language).clicked() {
                 self.lang = (self.lang + 1) % 3;
                 self.strings = Strings::for_lang(self.lang);
                 self.save_config();
             }
             ui.label(egui::RichText::new(self.strings.lang_name).weak());
+            // Справа: сортировка (текстом) и поиск.
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let edit = egui::TextEdit::singleline(&mut self.filter)
                     .hint_text(self.strings.search_hint)
                     .desired_width(260.0);
                 if ui.add(edit).changed() {
+                    self.list_dirty = true;
+                }
+                if Self::rect_button(ui, &tpl(self.strings.sort, self.strings.sorts[self.sort]))
+                    .clicked()
+                {
+                    self.sort = (self.sort + 1) % self.strings.sorts.len();
                     self.list_dirty = true;
                 }
             });
@@ -1016,6 +1177,12 @@ impl PhotoApp {
                 self.save_config();
             }
         });
+        // «Сканировать все диски» — перенесено сюда, к списку дисков и папок.
+        ui.separator();
+        if ui.button(self.strings.scan_all).clicked() {
+            let ctx = ui.ctx().clone();
+            self.scan_all_drives_with(ctx);
+        }
         if let Some(i) = remove {
             if i < self.folders.len() {
                 self.folders.remove(i);
@@ -1129,67 +1296,79 @@ impl PhotoApp {
             .show(ui, |ui| {
                 if !fullscreen {
                     ui.horizontal(|ui| {
-                        let left_arrow = egui::RichText::new("←").color(egui::Color32::WHITE);
-                        if ui.add(egui::Button::new(self.strings.back).left_text(left_arrow)).clicked() {
-                            self.step(-1);
-                        }
-                        let right_arrow = egui::RichText::new("→").color(egui::Color32::WHITE);
-                        if ui.add(egui::Button::new(self.strings.forward).right_text(right_arrow)).clicked() {
-                            self.step(1);
-                        }
-                        ui.separator();
-                        if ui.button("−").on_hover_text(self.strings.zoom_out).clicked() {
+                        let w = egui::Stroke::new(1.6, egui::Color32::WHITE);
+                        // Уменьшить: лупа с минусом.
+                        let (r, c) = Self::icon_btn(ui, self.strings.zoom_out);
+                        Self::draw_zoom(ui.painter(), c, w, false);
+                        if r.clicked() {
                             self.zoom = (self.zoom / 1.3).max(0.05);
                         }
-                        if ui.button("+").on_hover_text(self.strings.zoom_in).clicked() {
+                        // Увеличить: лупа с плюсом.
+                        let (r, c) = Self::icon_btn(ui, self.strings.zoom_in);
+                        Self::draw_zoom(ui.painter(), c, w, true);
+                        if r.clicked() {
                             self.zoom = (self.zoom * 1.3).min(30.0);
                         }
-                        if ui.button(self.strings.fit).clicked() {
+                        // Вписать: рамка.
+                        let (r, c) = Self::icon_btn(ui, self.strings.fit);
+                        Self::draw_fit(ui.painter(), c, w);
+                        if r.clicked() {
                             self.zoom = 1.0;
                             self.pan = egui::vec2(0.0, 0.0);
                         }
                         ui.separator();
-                        // Кнопка слайд-шоу: обычный вид, активное состояние
-                        // показывается синим текстом (без синей заливки).
-                        let sl_text = if self.slideshow {
-                            egui::RichText::new(self.strings.slideshow)
-                                .color(ACCENT)
-                                .strong()
+                        // Слайд-шоу: треугольник «play»; активное состояние — синий.
+                        let color = if self.slideshow {
+                            ACCENT
                         } else {
-                            egui::RichText::new(self.strings.slideshow)
+                            egui::Color32::WHITE
                         };
-                        let mut sl_btn = egui::Button::new(sl_text);
-                        if self.slideshow {
-                            // Переопределяем заливку, чтобы кнопка не становилась синей.
-                            sl_btn = sl_btn.fill(ui.visuals().faint_bg_color);
-                        }
-                        if ui.add(sl_btn)
-                            .on_hover_text(self.strings.slideshow_tip)
-                            .clicked()
-                        {
+                        let (r, c) = Self::icon_btn(ui, self.strings.slideshow_tip);
+                        Self::draw_play(ui.painter(), c, color);
+                        if r.clicked() {
                             self.slideshow = !self.slideshow;
                             self.last_slide = Instant::now();
                         }
                         ui.separator();
-                        if ui
-                            .button(self.strings.fullscreen)
-                            .on_hover_text(self.strings.fullscreen_tip)
-                            .clicked()
-                        {
+                        // Во весь экран: стрелки, расходящиеся наружу.
+                        let (r, c) = Self::icon_btn(ui, self.strings.fullscreen_tip);
+                        Self::draw_fullscreen(ui.painter(), c, w);
+                        if r.clicked() {
                             self.set_fullscreen(true, ctx);
                         }
-                        if ui.button(self.strings.close).clicked() {
+                        // Закрыть: крест.
+                        let (r, c) = Self::icon_btn(ui, self.strings.close);
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x - 5.0, c.y - 5.0), egui::pos2(c.x + 5.0, c.y + 5.0)],
+                            w,
+                        );
+                        ui.painter().line_segment(
+                            [egui::pos2(c.x - 5.0, c.y + 5.0), egui::pos2(c.x + 5.0, c.y - 5.0)],
+                            w,
+                        );
+                        if r.clicked() {
                             self.close_viewer();
                         }
-                        if ui
-                            .button(self.strings.show_in_explorer)
-                            .on_hover_text(self.strings.show_in_explorer_tip)
-                            .clicked()
-                        {
+                        // Показать в Проводнике: папка.
+                        let (r, c) = Self::icon_btn(ui, self.strings.show_in_explorer_tip);
+                        Self::draw_folder(ui.painter(), c, w);
+                        if r.clicked() {
                             if let Some(p) = self.viewer.clone() {
                                 open_in_explorer(&p);
                             }
                         }
+                        // Инфо: кружок с «i»; открытая панель — синяя иконка.
+                        let color = if self.info_open {
+                            ACCENT
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let (r, c) = Self::icon_btn(ui, self.strings.info);
+                        Self::draw_info(ui.painter(), c, w, color);
+                        if r.clicked() {
+                            self.info_open = !self.info_open;
+                        }
+                        // Имя файла справа.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(p) = self.viewer.as_ref() {
                                 ui.strong(file_name(p));
@@ -1310,10 +1489,13 @@ impl eframe::App for PhotoApp {
         let fullscreen_mode = self.viewer.is_some() && self.fullscreen;
 
         if !fullscreen_mode {
-            // Верхняя панель: статус.
-            egui::Panel::top("status_bar").show(ui, |ui| {
-                self.show_status_bar(ui);
-            });
+            // Верхняя панель со статусом — только в галерее; при открытом
+            // фото она скрыта, чтобы больше места было у снимка.
+            if self.viewer.is_none() {
+                egui::Panel::top("status_bar").show(ui, |ui| {
+                    self.show_status_bar(ui);
+                });
+            }
 
             // Папки — боковая панель слева; в просмотрщике она скрыта.
             if self.viewer.is_none() {
@@ -1377,7 +1559,7 @@ impl eframe::App for PhotoApp {
             }
 
             let area = egui::Area::new(egui::Id::unique("info_panel"))
-                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 40.0))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
                 .order(egui::Order::Foreground);
             area.show(&ctx, |ui| {
                 egui::Frame::new()
