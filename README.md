@@ -9,6 +9,7 @@ A lightweight photo viewer for **Windows 10/11**, written in **Rust** (egui/efra
 - Viewer: ←/→ navigation, wheel zoom, drag to pan, slideshow (4 s), borderless fullscreen
 - Floating icon panel in the viewer: previous / next / **rotate 90° clockwise** / **flip horizontally** (works in fullscreen too)
 - Show in Explorer, copy image to clipboard
+- **«Info» button** in the top bar opens a photo-info panel: file size, resolution, format, creation date (local timezone) — with a close button
 - UI languages: **Русский / English / 中文** (switch with the «Язык / Language» button; choice is saved)
 
 ## Download

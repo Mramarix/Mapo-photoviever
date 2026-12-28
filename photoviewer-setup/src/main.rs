@@ -2,6 +2,7 @@
 // Копирует приложение в %LOCALAPPDATA%\PhotoViewer (без прав администратора),
 // создаёт ярлыки в «Пуске» и (по желанию) на рабочем столе,
 // записывает запись в «Приложения и возможности» и поддерживает удаление (--uninstall).
+// Интерфейс установщика на трёх языках: английский (по умолчанию), русский, китайский.
 
 use std::env;
 use std::fs;
@@ -13,25 +14,143 @@ const APP_EXE: &[u8] = include_bytes!("../../photoviewer/target/release/photovie
 const APP_BIN: &str = "photoviewer.exe";
 const APP_ICON: &[u8] = include_bytes!("../../photoviewer/icon.ico");
 const DISPLAY_NAME: &str = "Mapo";
-const VERSION: &str = "1.0.0";
+const VERSION: &str = "1.0.2";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PhotoViewer";
 
+// ---------- строки интерфейса ----------
+
+struct Strings {
+    install_title: &'static str,
+    install_folder: &'static str,
+    folder_failed: &'static str,
+    copying: &'static str,
+    done_word: &'static str,
+    error_word: &'static str,
+    shortcut_ok: &'static str,
+    shortcut_failed: &'static str,
+    desktop_q: &'static str,
+    desktop_ok: &'static str,
+    desktop_failed: &'static str,
+    registry_added: &'static str,
+    installed: &'static str,
+    uninstalling: &'static str,
+    uninstalled: &'static str,
+    exit_hint: &'static str,
+    wscript_err: &'static str,
+}
+
+impl Strings {
+    fn for_lang(lang: usize) -> Self {
+        match lang {
+            2 => Self {
+                install_title: "安装 “{}” {}",
+                install_folder: "安装文件夹：{}",
+                folder_failed: "无法创建安装文件夹：{}",
+                copying: "正在复制程序… ",
+                done_word: "完成",
+                error_word: "错误：{}",
+                shortcut_ok: "开始菜单快捷方式已创建",
+                shortcut_failed: "无法创建开始菜单快捷方式：{}",
+                desktop_q: "创建桌面快捷方式？(Y/N)：",
+                desktop_ok: "桌面快捷方式已创建",
+                desktop_failed: "无法创建桌面快捷方式：{}",
+                registry_added: "程序已添加到应用列表",
+                installed: "完成！“{}”已安装。",
+                uninstalling: "正在卸载“{}”…",
+                uninstalled: "卸载完成。",
+                exit_hint: "按回车键退出…",
+                wscript_err: "wscript 运行出错",
+            },
+            1 => Self {
+                install_title: "Installing “{}” {}",
+                install_folder: "Install folder: {}",
+                folder_failed: "Failed to create install folder: {}",
+                copying: "Copying application… ",
+                done_word: "done",
+                error_word: "error: {}",
+                shortcut_ok: "Start Menu shortcut created",
+                shortcut_failed: "Failed to create Start Menu shortcut: {}",
+                desktop_q: "Create a desktop shortcut? (Y/N): ",
+                desktop_ok: "Desktop shortcut created",
+                desktop_failed: "Failed to create desktop shortcut: {}",
+                registry_added: "Program added to the apps list",
+                installed: "Done! “{}” is installed.",
+                uninstalling: "Uninstalling “{}”…",
+                uninstalled: "Uninstall complete.",
+                exit_hint: "Press Enter to exit…",
+                wscript_err: "wscript exited with an error",
+            },
+            _ => Self {
+                install_title: "Установка «{}» {}",
+                install_folder: "Папка установки: {}",
+                folder_failed: "Не удалось создать папку установки: {}",
+                copying: "Копирование приложения… ",
+                done_word: "готово",
+                error_word: "ошибка: {}",
+                shortcut_ok: "Ярлык в меню «Пуск» создан",
+                shortcut_failed: "Не удалось создать ярлык в «Пуске»: {}",
+                desktop_q: "Создать ярлык на рабочем столе? (Y/N): ",
+                desktop_ok: "Ярлык на рабочем столе создан",
+                desktop_failed: "Не удалось создать ярлык на рабочем столе: {}",
+                registry_added: "Программа добавлена в список приложений",
+                installed: "Готово! «{}» установлена.",
+                uninstalling: "Удаление «{}»…",
+                uninstalled: "Удаление завершено.",
+                exit_hint: "Нажмите Enter для выхода…",
+                wscript_err: "wscript завершился с ошибкой",
+            },
+        }
+    }
+}
+
 fn main() {
-    // Переводим консоль в UTF-8, чтобы русский текст отображался корректно.
+    // Переводим консоль в UTF-8, чтобы нерусские тексты отображались корректно.
     let _ = Command::new("cmd").args(["/c", "chcp 65001 >nul"]).status();
 
     let args: Vec<String> = env::args().collect();
-    if args.iter().any(|a| a == "--uninstall") {
-        run_uninstall();
+    let uninstall = args.iter().any(|a| a == "--uninstall");
+
+    // Выбор языка: 1 — английский (по умолчанию), 2 — русский, 3 — китайский.
+    let lang = if uninstall { 1 } else { ask_language() };
+    let s = Strings::for_lang(lang);
+
+    if uninstall {
+        run_uninstall(&s);
     } else {
-        run_install();
+        run_install(&s);
     }
 
     println!();
-    print!("Нажмите Enter для выхода…");
+    print!("{}", s.exit_hint);
     let _ = std::io::stdout().flush();
     let mut buf = String::new();
     let _ = std::io::stdin().read_line(&mut buf);
+}
+
+fn ask_language() -> usize {
+    println!("Language / Язык / 语言:");
+    println!("  1) English  (default)");
+    println!("  2) Русский");
+    println!("  3) 中文");
+    print!("Choice [1]: ");
+    let _ = std::io::stdout().flush();
+    let mut buf = String::new();
+    let _ = std::io::stdin().read_line(&mut buf);
+    match buf.trim() {
+        "2" => 0,
+        "3" => 2,
+        _ => 1,
+    }
+}
+
+// Подстановка аргументов в шаблон:println! требует литерал,
+// поэтому текст собираем заранее.
+fn tpl(template: &str, arg: impl std::fmt::Display) -> String {
+    template.replacen("{}", &arg.to_string(), 1)
+}
+
+fn tpl2(template: &str, a: impl std::fmt::Display, b: impl std::fmt::Display) -> String {
+    tpl(&tpl(template, a), b)
 }
 
 // ---------- пути ----------
@@ -66,25 +185,25 @@ fn desktop_dir() -> Option<PathBuf> {
 
 // ---------- установка ----------
 
-fn run_install() {
-    println!("Установка «{}» {}", DISPLAY_NAME, VERSION);
+fn run_install(s: &Strings) {
+    println!("{}", tpl2(s.install_title, DISPLAY_NAME, VERSION));
     println!("----------------------------------------------");
     let dir = install_dir();
     let app_path = dir.join(APP_BIN);
-    println!("Папка установки: {}", dir.display());
+    println!("{}", tpl(s.install_folder, dir.display()));
 
     if let Err(e) = fs::create_dir_all(&dir) {
-        println!("Не удалось создать папку установки: {}", e);
+        println!("{}", tpl(s.folder_failed, e));
         return;
     }
 
-    print!("Копирование приложения… ");
+    print!("{}", s.copying);
     let _ = std::io::stdout().flush();
     if let Err(e) = fs::write(&app_path, APP_EXE) {
-        println!("ошибка: {}", e);
+        println!("{}", tpl(s.error_word, e));
         return;
     }
-    println!("готово");
+    println!("{}", s.done_word);
 
     // Иконка приложения — для ярлыков и списка приложений.
     let icon_path = dir.join("icon.ico");
@@ -100,41 +219,41 @@ fn run_install() {
     let sm = start_menu_dir();
     if fs::create_dir_all(&sm).is_ok() {
         let lnk = sm.join("Mapo.lnk");
-        match make_shortcut(&lnk, &app_path, &dir, &icon_path) {
-            Ok(()) => println!("Ярлык в меню «Пуск» создан"),
-            Err(e) => println!("Не удалось создать ярлык в «Пуске»: {}", e),
+        match make_shortcut(&lnk, &app_path, &dir, &icon_path, s) {
+            Ok(()) => println!("{}", s.shortcut_ok),
+            Err(e) => println!("{}", tpl(s.shortcut_failed, e)),
         }
     }
 
     // Ярлык на рабочем столе (по желанию)
     let mut answer = String::new();
-    print!("Создать ярлык на рабочем столе? (Y/N): ");
+    print!("{}", s.desktop_q);
     let _ = std::io::stdout().flush();
     let _ = std::io::stdin().read_line(&mut answer);
     let a = answer.trim().to_lowercase();
-    if a == "y" || a == "yes" || a == "д" || a == "да" {
+    if a == "y" || a == "yes" || a == "д" || a == "да" || a == "是" {
         if let Some(dd) = desktop_dir() {
             let lnk = dd.join("Mapo.lnk");
-            match make_shortcut(&lnk, &app_path, &dir, &icon_path) {
-                Ok(()) => println!("Ярлык на рабочем столе создан"),
-                Err(e) => println!("Не удалось создать ярлык на рабочем столе: {}", e),
+            match make_shortcut(&lnk, &app_path, &dir, &icon_path, s) {
+                Ok(()) => println!("{}", s.desktop_ok),
+                Err(e) => println!("{}", tpl(s.desktop_failed, e)),
             }
         }
     }
 
     // Запись в «Приложения и возможности»
     if write_registry(&registry_install_content(&app_path)) {
-        println!("Программа добавлена в список приложений");
+        println!("{}", s.registry_added);
     }
 
     println!("----------------------------------------------");
-    println!("Готово! «{}» установлена.", DISPLAY_NAME);
+    println!("{}", tpl(s.installed, DISPLAY_NAME));
 }
 
 // ---------- удаление ----------
 
-fn run_uninstall() {
-    println!("Удаление «{}»…", DISPLAY_NAME);
+fn run_uninstall(s: &Strings) {
+    println!("{}", tpl(s.uninstalling, DISPLAY_NAME));
     let dir = install_dir();
 
     // Ярлыки
@@ -173,12 +292,18 @@ fn run_uninstall() {
             .spawn();
     }
 
-    println!("Удаление завершено.");
+    println!("{}", s.uninstalled);
 }
 
 // ---------- ярлыки через VBS ----------
 
-fn make_shortcut(lnk: &Path, target: &Path, workdir: &Path, icon: &Path) -> std::io::Result<()> {
+fn make_shortcut(
+    lnk: &Path,
+    target: &Path,
+    workdir: &Path,
+    icon: &Path,
+    s: &Strings,
+) -> std::io::Result<()> {
     let script = format!(
         "Set o = CreateObject(\"WScript.Shell\")\n\
          Set l = o.CreateShortcut(\"{}\")\n\
@@ -202,7 +327,7 @@ fn make_shortcut(lnk: &Path, target: &Path, workdir: &Path, icon: &Path) -> std:
     if status.success() {
         Ok(())
     } else {
-        Err(std::io::Error::other("wscript завершился с ошибкой"))
+        Err(std::io::Error::other(s.wscript_err))
     }
 }
 

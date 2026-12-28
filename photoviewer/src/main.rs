@@ -14,6 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
+use chrono::{Local, TimeZone};
 
 use eframe::egui;
 
@@ -28,7 +29,7 @@ const SLIDESHOW_SECS: u64 = 4;
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(86, 140, 255);
 
 const EXTENSIONS: &[&str] = &[
-    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff",
+    "jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif",
 ];
 
 // Каталог такого имени не сканируется (системные мусорные папки).
@@ -76,6 +77,8 @@ struct Strings {
     loading: &'static str,
     back: &'static str,
     forward: &'static str,
+    rotate: &'static str,
+    flip: &'static str,
     zoom_out: &'static str,
     zoom_in: &'static str,
     fit: &'static str,
@@ -94,6 +97,15 @@ struct Strings {
     pick_folder: &'static str,
     language: &'static str,
     lang_name: &'static str,
+    // Кнопка и панель «Информация о фото».
+    info: &'static str,
+    info_title: &'static str,
+    info_size: &'static str,
+    info_resolution: &'static str,
+    info_format: &'static str,
+    info_created: &'static str,
+    // Единицы размера файла: байты, КБ, МБ, ГБ
+    units: [&'static str; 4],
 }
 
 impl Strings {
@@ -121,6 +133,8 @@ impl Strings {
                 filter_empty: "No photos match the filter.",
                 loading: "Loading photo…",
                 back: "Back",
+                rotate: "Rotate 90° clockwise",
+                flip: "Flip horizontally",
                 forward: "Forward",
                 zoom_out: "Zoom out",
                 zoom_in: "Zoom in",
@@ -140,6 +154,13 @@ impl Strings {
                 pick_folder: "Choose a folder with photos",
                 language: "Language",
                 lang_name: "English",
+                info: "Info",
+                info_title: "Photo info",
+                info_size: "File size",
+                info_resolution: "Resolution",
+                info_format: "Format",
+                info_created: "Created",
+                units: ["B", "KB", "MB", "GB"],
             },
             2 => Self {
                 app_title: "照片",
@@ -163,6 +184,8 @@ impl Strings {
                 filter_empty: "没有符合筛选条件的照片。",
                 loading: "正在加载照片…",
                 back: "后退",
+                rotate: "顺时针旋转 90°",
+                flip: "水平翻转",
                 forward: "前进",
                 zoom_out: "缩小",
                 zoom_in: "放大",
@@ -182,6 +205,13 @@ impl Strings {
                 pick_folder: "选择包含照片的文件夹",
                 language: "语言",
                 lang_name: "中文",
+                info: "信息",
+                info_title: "图片信息",
+                info_size: "文件大小",
+                info_resolution: "分辨率",
+                info_format: "格式",
+                info_created: "创建时间",
+                units: ["B", "KB", "MB", "GB"],
             },
             _ => Self {
                 app_title: "Фото",
@@ -205,6 +235,8 @@ impl Strings {
                 filter_empty: "Нет фото, подходящих под фильтр.",
                 loading: "Загрузка фото…",
                 back: "Назад",
+                rotate: "Повернуть на 90° по часовой",
+                flip: "Отразить по горизонтали",
                 forward: "Вперёд",
                 zoom_out: "Уменьшить",
                 zoom_in: "Увеличить",
@@ -224,6 +256,13 @@ impl Strings {
                 pick_folder: "Выберите папку с фотографиями",
                 language: "Язык",
                 lang_name: "Русский",
+                info: "Инфо",
+                info_title: "Информация о фото",
+                info_size: "Размер файла",
+                info_resolution: "Разрешение",
+                info_format: "Формат",
+                info_created: "Дата создания",
+                units: ["Б", "КБ", "МБ", "ГБ"],
             },
         }
     }
@@ -312,6 +351,11 @@ struct PhotoApp {
     viewer: Option<PathBuf>,
     viewer_tex: Option<egui::TextureHandle>,
     viewer_rgba: Option<(Vec<u8>, u32, u32)>,
+    // Поворот (0..3 — число поворотов на 90° по часовой) и отражение
+    // по горизонтали для каждого открытого фото.
+    transforms: HashMap<PathBuf, (u8, bool)>,
+    // Открыта ли панель «Информация о фото».
+    info_open: bool,
     zoom: f32,
     pan: egui::Vec2,
     slideshow: bool,
@@ -352,15 +396,15 @@ impl PhotoApp {
                             }
                         }
                     };
-                    match image::open(&path) {
-                        Ok(img) => {
+                    match open_image(&path) {
+                        Some(img) => {
                             let thumb: image::RgbaImage =
                                 image::imageops::thumbnail(&img, THUMB_SIZE, THUMB_SIZE);
                             if tx.send(WorkerMsg::Thumb(path, thumb)).is_err() {
                                 return;
                             }
                         }
-                        Err(_) => {
+                        None => {
                             if tx.send(WorkerMsg::Failed(path)).is_err() {
                                 return;
                             }
@@ -378,9 +422,9 @@ impl PhotoApp {
             let ctx2 = ctx.clone();
             thread::spawn(move || {
                 for path in full_rx {
-                    let msg = match image::open(&path) {
-                        Ok(img) => WorkerMsg::Full(path, img),
-                        Err(_) => WorkerMsg::Failed(path),
+                    let msg = match open_image(&path) {
+                        Some(img) => WorkerMsg::Full(path, img),
+                        None => WorkerMsg::Failed(path),
                     };
                     if full_res_tx.send(msg).is_err() {
                         return;
@@ -415,6 +459,8 @@ impl PhotoApp {
             viewer: None,
             viewer_tex: None,
             viewer_rgba: None,
+            transforms: HashMap::new(),
+            info_open: false,
             zoom: 1.0,
             pan: egui::vec2(0.0, 0.0),
             slideshow: false,
@@ -575,8 +621,20 @@ impl PhotoApp {
                     self.thumbnails.insert(path.clone(), tex);
                     self.thumb_order.push_back(path);
                 }
-                WorkerMsg::Full(path, img) => {
+                WorkerMsg::Full(path, mut img) => {
                     if self.viewer.as_ref() == Some(&path) {
+                        // Применяем сохранённые поворот и отражение этого фото.
+                        let (rot, flip) = self.transforms.get(&path).copied().unwrap_or((0, false));
+                        if flip {
+                            img = image::DynamicImage::ImageRgba8(image::imageops::flip_horizontal(
+                                &img.to_rgba8(),
+                            ));
+                        }
+                        for _ in 0..rot {
+                            img = image::DynamicImage::ImageRgba8(image::imageops::rotate270(
+                                &img.to_rgba8(),
+                            ));
+                        }
                         let rgba = img.to_rgba8();
                         let color = egui::ColorImage::from_rgba_unmultiplied(
                             [img.width() as usize, img.height() as usize],
@@ -692,6 +750,46 @@ impl PhotoApp {
         self.fullscreen = false;
     }
 
+    // Перерисовывает текущее фото из пикселей и обновляет текстуру.
+    fn apply_viewer_pixels(&mut self, ctx: &egui::Context, img: image::RgbaImage) {
+        let (w, h) = (img.width(), img.height());
+        if let Some(p) = self.viewer.clone() {
+            let color =
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], img.as_raw());
+            let name = format!("full:{}", p.to_string_lossy());
+            self.viewer_tex = Some(ctx.load_texture(name, color, egui::TextureOptions::LINEAR));
+        }
+        self.viewer_rgba = Some((img.into_raw(), w, h));
+    }
+
+    // Поворот открытого фото на 90° по часовой стрелке.
+    fn rotate_current(&mut self, ctx: &egui::Context) {
+        if let Some((rgba, w, h)) = self.viewer_rgba.clone() {
+            if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+                let rotated = image::imageops::rotate270(&img);
+                self.apply_viewer_pixels(ctx, rotated);
+                if let Some(p) = self.viewer.clone() {
+                    let e = self.transforms.entry(p).or_insert((0, false));
+                    e.0 = (e.0 + 1) % 4;
+                }
+            }
+        }
+    }
+
+    // Отражение открытого фото по горизонтали.
+    fn flip_current(&mut self, ctx: &egui::Context) {
+        if let Some((rgba, w, h)) = self.viewer_rgba.clone() {
+            if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
+                let flipped = image::imageops::flip_horizontal(&img);
+                self.apply_viewer_pixels(ctx, flipped);
+                if let Some(p) = self.viewer.clone() {
+                    let e = self.transforms.entry(p).or_insert((0, false));
+                    e.1 = !e.1;
+                }
+            }
+        }
+    }
+
     // Войти/выйти из настоящего полноэкранного режима: окно занимает весь
     // экран (borderless fullscreen — поверх панели задач, без рамок).
     fn set_fullscreen(&mut self, on: bool, ctx: &egui::Context) {
@@ -795,6 +893,14 @@ impl PhotoApp {
                 }
                 ui.label(s);
             }
+            // Кнопка «Инфо» справа: открывает панель информации о фото.
+            // Активна, только когда открыто фото.
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let btn = ui.add_enabled(self.viewer.is_some(), egui::Button::new(self.strings.info));
+                if btn.clicked() {
+                    self.info_open = !self.info_open;
+                }
+            });
         });
     }
 
@@ -1002,7 +1108,7 @@ impl PhotoApp {
         let tip = format!(
             "{}  •  {}",
             file_name(&path),
-            human_size(self.photos[idx].size)
+            human_size(self.strings.units, self.photos[idx].size)
         );
         let resp = resp.on_hover_text(tip);
         resp.context_menu(|ui| {
@@ -1043,11 +1149,25 @@ impl PhotoApp {
                             self.pan = egui::vec2(0.0, 0.0);
                         }
                         ui.separator();
-                        if ui
-                            .toggle_value(&mut self.slideshow, self.strings.slideshow)
+                        // Кнопка слайд-шоу: обычный вид, активное состояние
+                        // показывается синим текстом (без синей заливки).
+                        let sl_text = if self.slideshow {
+                            egui::RichText::new(self.strings.slideshow)
+                                .color(ACCENT)
+                                .strong()
+                        } else {
+                            egui::RichText::new(self.strings.slideshow)
+                        };
+                        let mut sl_btn = egui::Button::new(sl_text);
+                        if self.slideshow {
+                            // Переопределяем заливку, чтобы кнопка не становилась синей.
+                            sl_btn = sl_btn.fill(ui.visuals().faint_bg_color);
+                        }
+                        if ui.add(sl_btn)
                             .on_hover_text(self.strings.slideshow_tip)
-                            .changed()
+                            .clicked()
                         {
+                            self.slideshow = !self.slideshow;
                             self.last_slide = Instant::now();
                         }
                         ui.separator();
@@ -1132,6 +1252,51 @@ impl PhotoApp {
                     });
                 }
             });
+
+            // Всплывающая панель с иконками (без текста): назад / вперёд /
+            // поворот на 90° / отражение по горизонтали. Видна и в полноэкранном
+            // режиме — привязана к низу экрана.
+            if self.viewer.is_some() {
+                let area = egui::Area::new(egui::Id::unique("viewer_tools"))
+                    .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -56.0))
+                    .order(egui::Order::Foreground);
+                area.show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_gray(24))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(80)))
+                        .corner_radius(egui::CornerRadius::same(6))
+                        .inner_margin(egui::Margin::same(6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let icon = |ui: &mut egui::Ui, glyph: &str, tip: &str| {
+                                    ui.add(
+                                        egui::Button::new(
+                                            egui::RichText::new(glyph)
+                                                .color(egui::Color32::WHITE)
+                                                .size(18.0),
+                                        )
+                                        .frame(true)
+                                        .min_size(egui::vec2(36.0, 30.0)),
+                                    )
+                                    .on_hover_text(tip)
+                                };
+                                if icon(ui, "←", self.strings.back).clicked() {
+                                    self.step(-1);
+                                }
+                                if icon(ui, "→", self.strings.forward).clicked() {
+                                    self.step(1);
+                                }
+                                ui.separator();
+                                if icon(ui, "↻", self.strings.rotate).clicked() {
+                                    self.rotate_current(ctx);
+                                }
+                                if icon(ui, "⇄", self.strings.flip).clicked() {
+                                    self.flip_current(ctx);
+                                }
+                            });
+                        });
+                });
+            }
     }
 }
 
@@ -1174,6 +1339,72 @@ impl eframe::App for PhotoApp {
             }
         });
 
+        // Всплывающая панель «Информация о фото» — справа сверху,
+        // под верхней панелью. Открывается кнопкой «Инфо».
+        if self.info_open && self.viewer.is_some() {
+            let mut rows: Vec<(String, String)> = Vec::new();
+            if let Some(p) = self.viewer.clone() {
+                let meta = std::fs::metadata(&p).ok();
+                if let Some(m) = &meta {
+                    rows.push((
+                        self.strings.info_size.to_string(),
+                        human_size(self.strings.units, m.len()),
+                    ));
+                }
+                if let Some((_, w, h)) = &self.viewer_rgba {
+                    rows.push((
+                        self.strings.info_resolution.to_string(),
+                        format!("{} × {}", w, h),
+                    ));
+                }
+                let ext = p
+                    .extension()
+                    .map(|e| e.to_string_lossy().to_uppercase())
+                    .unwrap_or_default();
+                rows.push((self.strings.info_format.to_string(), ext));
+                // Дата создания; если недоступна — дата изменения.
+                let created = meta
+                    .as_ref()
+                    .and_then(|m| m.created().ok())
+                    .or_else(|| meta.as_ref().and_then(|m| m.modified().ok()));
+                if let Some(t) = created {
+                    let secs = t
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    rows.push((self.strings.info_created.to_string(), format_created(secs)));
+                }
+            }
+
+            let area = egui::Area::new(egui::Id::unique("info_panel"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 40.0))
+                .order(egui::Order::Foreground);
+            area.show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_gray(24))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(80)))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.strong(self.strings.info_title);
+                            ui.add_space(8.0);
+                            for (label, value) in &rows {
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new(label).weak());
+                                    ui.label(egui::RichText::new(value).monospace());
+                                });
+                            }
+                            ui.add_space(10.0);
+                            // Кнопка закрытия панели.
+                            if ui.button(self.strings.close).clicked() {
+                                self.info_open = false;
+                            }
+                        });
+                    });
+            });
+        }
+
         let hint_active = fullscreen_mode && Instant::now() < self.fs_hint_until;
         if self.scanning || self.slideshow || hint_active {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1184,6 +1415,24 @@ impl eframe::App for PhotoApp {
 // Подставляет один аргумент в шаблон с "{}" (шаблоны берутся из Strings).
 fn tpl(template: &str, arg: impl std::fmt::Display) -> String {
     template.replacen("{}", &arg.to_string(), 1)
+}
+
+// Открывает изображение любым поддерживаемым способом:
+// HEIC/HEIF (фото с iPhone) декодирует чисторустовый крейт heifer.
+fn open_image(path: &Path) -> Option<image::DynamicImage> {
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    if ext == "heic" || ext == "heif" {
+        let bytes = std::fs::read(path).ok()?;
+        // decode_srgb — цвета конвертируются в sRGB из профиля файла
+        // (важно для фото iPhone с Display P3).
+        let img = heifer::decode_srgb(&bytes).ok()?;
+        let buf = image::RgbaImage::from_raw(img.width, img.height, img.to_rgba8())?;
+        return Some(image::DynamicImage::ImageRgba8(buf));
+    }
+    image::open(path).ok()
 }
 
 fn file_name(p: &Path) -> String {
@@ -1277,18 +1526,25 @@ fn short_name(p: &str) -> String {
     }
 }
 
-fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 4] = ["Б", "КБ", "МБ", "ГБ"];
+fn human_size(units: [&'static str; 4], bytes: u64) -> String {
     let mut v = bytes as f64;
     let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
+    while v >= 1024.0 && u < units.len() - 1 {
         v /= 1024.0;
         u += 1;
     }
     if u == 0 {
-        format!("{} {}", bytes, UNITS[0])
+        format!("{} {}", bytes, units[0])
     } else {
-        format!("{:.1} {}", v, UNITS[u])
+        format!("{:.1} {}", v, units[u])
+    }
+}
+
+// Форматирует секунды UNIX в дату и время в местном часовом поясе.
+fn format_created(unix_secs: u64) -> String {
+    match Local.timestamp_opt(unix_secs as i64, 0).single() {
+        Some(dt) => dt.format("%Y-%m-%d %H:%M").to_string(),
+        None => unix_secs.to_string(),
     }
 }
 
