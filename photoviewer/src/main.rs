@@ -1,6 +1,8 @@
 // Просмотрщик фотографий: сканирует папки (или весь компьютер) в поиске фото,
 // показывает сетку миниатюр и полноэкранный просмотрщик.
 // Форматы: JPEG, PNG, GIF, WEBP, BMP, TIFF.
+// Анимированные GIF воспроизводятся покадрово (кнопка паузы рядом с поворотом).
+// Конвертация: фото можно сохранить в другом формате (кнопка в просмотрщике).
 
 // В релизе программа не должна открывать окно консоли.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -24,6 +26,8 @@ const CELL_H: f32 = CELL + 26.0; // карточка + место под под�
 const MAX_CACHED_THUMBS: usize = 3000;
 const THUMB_WORKERS: usize = 4;
 const SLIDESHOW_SECS: u64 = 4;
+// Максимум кадров анимированного GIF, которые декодируются в память.
+const MAX_GIF_FRAMES: usize = 600;
 
 // Акцентный цвет современного интерфейса (синий).
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(86, 140, 255);
@@ -83,6 +87,9 @@ struct Strings {
     forward: &'static str,
     rotate: &'static str,
     flip: &'static str,
+    // Воспроизведение/пауза анимации GIF.
+    gif_play: &'static str,
+    gif_pause: &'static str,
     zoom_out: &'static str,
     zoom_in: &'static str,
     fit: &'static str,
@@ -108,6 +115,13 @@ struct Strings {
     info_resolution: &'static str,
     info_format: &'static str,
     info_created: &'static str,
+    // Кнопка конвертации формата и меню выбора формата.
+    convert_tip: &'static str,
+    convert_title: &'static str,
+    convert_all_files: &'static str,
+    save_title: &'static str,
+    convert_saved: &'static str,
+    convert_failed: &'static str,
     // Единицы размера файла: байты, КБ, МБ, ГБ
     units: [&'static str; 4],
 }
@@ -143,6 +157,8 @@ impl Strings {
                 back: "Back",
                 rotate: "Rotate 90° clockwise",
                 flip: "Flip horizontally",
+                gif_play: "Play animation",
+                gif_pause: "Pause animation",
                 forward: "Forward",
                 zoom_out: "Zoom out",
                 zoom_in: "Zoom in",
@@ -168,6 +184,12 @@ impl Strings {
                 info_resolution: "Resolution",
                 info_format: "Format",
                 info_created: "Created",
+                convert_tip: "Save the photo in another format",
+                convert_title: "Choose a format",
+                convert_all_files: "All files",
+                save_title: "Save photo as",
+                convert_saved: "Saved: {}",
+                convert_failed: "Could not convert: {}",
                 units: ["B", "KB", "MB", "GB"],
             },
             2 => Self {
@@ -198,6 +220,8 @@ impl Strings {
                 back: "后退",
                 rotate: "顺时针旋转 90°",
                 flip: "水平翻转",
+                gif_play: "播放动画",
+                gif_pause: "暂停动画",
                 forward: "前进",
                 zoom_out: "缩小",
                 zoom_in: "放大",
@@ -223,6 +247,12 @@ impl Strings {
                 info_resolution: "分辨率",
                 info_format: "格式",
                 info_created: "创建时间",
+                convert_tip: "以其他格式保存照片",
+                convert_title: "选择格式",
+                convert_all_files: "所有文件",
+                save_title: "照片另存为",
+                convert_saved: "已保存：{}",
+                convert_failed: "转换失败：{}",
                 units: ["B", "KB", "MB", "GB"],
             },
             _ => Self {
@@ -253,6 +283,8 @@ impl Strings {
                 back: "Назад",
                 rotate: "Повернуть на 90° по часовой",
                 flip: "Отразить по горизонтали",
+                gif_play: "Воспроизвести анимацию",
+                gif_pause: "Пауза анимации",
                 forward: "Вперёд",
                 zoom_out: "Уменьшить",
                 zoom_in: "Увеличить",
@@ -278,6 +310,12 @@ impl Strings {
                 info_resolution: "Разрешение",
                 info_format: "Формат",
                 info_created: "Дата создания",
+                convert_tip: "Сохранить фото в другом формате",
+                convert_title: "Выберите формат",
+                convert_all_files: "Все файлы",
+                save_title: "Сохранить фото как",
+                convert_saved: "Сохранено: {}",
+                convert_failed: "Не удалось конвертировать: {}",
                 units: ["Б", "КБ", "МБ", "ГБ"],
             },
         }
@@ -317,6 +355,8 @@ enum ScanMsg {
 enum WorkerMsg {
     Thumb(PathBuf, image::RgbaImage),
     Full(PathBuf, image::DynamicImage),
+    // Анимированный GIF: кадры (полные изображения) и задержки в миллисекундах.
+    Gif(PathBuf, Vec<image::RgbaImage>, Vec<u32>),
     Failed(PathBuf),
 }
 
@@ -331,6 +371,8 @@ enum StatusKind {
     CopyNoPhoto,
     DefaultSet,
     DefaultFailed(String),
+    ConvertSaved(String),
+    ConvertFailed(String),
 }
 
 struct PhotoApp {
@@ -369,11 +411,21 @@ struct PhotoApp {
     viewer: Option<PathBuf>,
     viewer_tex: Option<egui::TextureHandle>,
     viewer_rgba: Option<(Vec<u8>, u32, u32)>,
+    // Анимация GIF: все кадры и задержки между ними (миллисекунды),
+    // индекс текущего кадра, флаг воспроизведения и начало отсчёта кадра.
+    gif_frames: Option<(Vec<image::RgbaImage>, Vec<u32>)>,
+    gif_idx: usize,
+    gif_playing: bool,
+    gif_frame_start: Instant,
     // Поворот (0..3 — число поворотов на 90° по часовой) и отражение
     // по горизонтали для каждого открытого фото.
     transforms: HashMap<PathBuf, (u8, bool)>,
     // Открыта ли панель «Информация о фото».
     info_open: bool,
+    // Открыто ли меню выбора формата для конвертации фото.
+    convert_open: bool,
+    // Временное сообщение внизу просмотрщика (текст и время окончания).
+    toast: Option<(String, Instant)>,
     zoom: f32,
     pan: egui::Vec2,
     slideshow: bool,
@@ -440,9 +492,25 @@ impl PhotoApp {
             let ctx2 = ctx.clone();
             thread::spawn(move || {
                 for path in full_rx {
-                    let msg = match open_image(&path) {
-                        Some(img) => WorkerMsg::Full(path, img),
-                        None => WorkerMsg::Failed(path),
+                    let ext = path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_lowercase())
+                        .unwrap_or_default();
+                    let msg = if ext == "gif" {
+                        // Анимированный GIF декодируется покадрово;
+                        // статичный GIF открывается как одно изображение.
+                        match decode_gif_frames(&path) {
+                            Some((frames, delays)) => WorkerMsg::Gif(path, frames, delays),
+                            None => match open_image(&path) {
+                                Some(img) => WorkerMsg::Full(path, img),
+                                None => WorkerMsg::Failed(path),
+                            },
+                        }
+                    } else {
+                        match open_image(&path) {
+                            Some(img) => WorkerMsg::Full(path, img),
+                            None => WorkerMsg::Failed(path),
+                        }
                     };
                     if full_res_tx.send(msg).is_err() {
                         return;
@@ -477,8 +545,14 @@ impl PhotoApp {
             viewer: None,
             viewer_tex: None,
             viewer_rgba: None,
+            gif_frames: None,
+            gif_idx: 0,
+            gif_playing: true,
+            gif_frame_start: Instant::now(),
             transforms: HashMap::new(),
             info_open: false,
+            convert_open: false,
+            toast: None,
             zoom: 1.0,
             pan: egui::vec2(0.0, 0.0),
             slideshow: false,
@@ -670,6 +744,29 @@ impl PhotoApp {
                         self.viewer_rgba = Some((rgba.into_raw(), img.width(), img.height()));
                     }
                 }
+                WorkerMsg::Gif(path, mut frames, delays) => {
+                    if self.viewer.as_ref() == Some(&path) {
+                        // Применяем сохранённые поворот и отражение ко всем кадрам.
+                        let (rot, flip) = self.transforms.get(&path).copied().unwrap_or((0, false));
+                        for f in frames.iter_mut() {
+                            if flip {
+                                let r = image::imageops::flip_horizontal(f);
+                                *f = r;
+                            }
+                            for _ in 0..rot {
+                                let r = image::imageops::rotate270(f);
+                                *f = r;
+                            }
+                        }
+                        self.gif_frames = Some((frames, delays));
+                        self.gif_idx = 0;
+                        self.gif_playing = true;
+                        self.gif_frame_start = Instant::now();
+                        if let Some((frames, _)) = self.gif_frames.as_ref() {
+                            self.apply_viewer_pixels(ctx, frames[0].clone());
+                        }
+                    }
+                }
                 WorkerMsg::Failed(path) => {
                     self.pending_thumbs.remove(&path);
                     if self.viewer.as_ref() == Some(&path) {
@@ -732,6 +829,36 @@ impl PhotoApp {
         }
     }
 
+    // Продвигает кадры анимации GIF: показывает следующий кадр,
+    // когда прошло достаточно времени (задержка кадра). Пока анимация
+    // воспроизводится, запрашивает перерисовку окна.
+    fn tick_gif(&mut self, ctx: &egui::Context) {
+        if !self.gif_playing {
+            return;
+        }
+        let Some((frames, delays)) = self.gif_frames.as_ref() else {
+            return;
+        };
+        if frames.len() < 2 {
+            return;
+        }
+        let mut idx = self.gif_idx;
+        let mut elapsed = self.gif_frame_start.elapsed().as_millis() as u64;
+        let mut next: Option<usize> = None;
+        while elapsed >= delays[idx].max(1) as u64 {
+            elapsed -= delays[idx].max(1) as u64;
+            idx = (idx + 1) % frames.len();
+            next = Some(idx);
+        }
+        if let Some(i) = next {
+            self.gif_idx = i;
+            self.gif_frame_start = Instant::now() - Duration::from_millis(elapsed);
+            let frame = frames[i].clone();
+            self.apply_viewer_pixels(ctx, frame);
+        }
+        ctx.request_repaint();
+    }
+
     // ---------- просмотрщик ----------
 
     fn open_photo(&mut self, idx: usize) {
@@ -739,6 +866,9 @@ impl PhotoApp {
             self.viewer = Some(info.path.clone());
             self.viewer_tex = None;
             self.viewer_rgba = None;
+            self.gif_frames = None;
+            self.gif_idx = 0;
+            self.gif_playing = true;
             self.full_requested = None;
             self.zoom = 1.0;
             self.pan = egui::vec2(0.0, 0.0);
@@ -753,6 +883,9 @@ impl PhotoApp {
             self.viewer = Some(path);
             self.viewer_tex = None;
             self.viewer_rgba = None;
+            self.gif_frames = None;
+            self.gif_idx = 0;
+            self.gif_playing = true;
             self.full_requested = None;
             self.zoom = 1.0;
             self.pan = egui::vec2(0.0, 0.0);
@@ -782,9 +915,14 @@ impl PhotoApp {
         self.viewer = None;
         self.viewer_tex = None;
         self.viewer_rgba = None;
+        self.gif_frames = None;
+        self.gif_idx = 0;
+        self.gif_playing = true;
         self.full_requested = None;
         self.slideshow = false;
         self.fullscreen = false;
+        self.convert_open = false;
+        self.toast = None;
     }
 
     // Перерисовывает текущее фото из пикселей и обновляет текстуру.
@@ -801,6 +939,26 @@ impl PhotoApp {
 
     // Поворот открытого фото на 90° по часовой стрелке.
     fn rotate_current(&mut self, ctx: &egui::Context) {
+        // Анимированный GIF: поворачиваются все кадры анимации.
+        if self.gif_frames.is_some() {
+            if let Some((frames, _)) = self.gif_frames.as_mut() {
+                for f in frames.iter_mut() {
+                    let r = image::imageops::rotate270(f);
+                    *f = r;
+                }
+            }
+            if let Some(p) = self.viewer.clone() {
+                let e = self.transforms.entry(p).or_insert((0, false));
+                e.0 = (e.0 + 1) % 4;
+            }
+            if let Some((frames, _)) = self.gif_frames.as_ref() {
+                if self.gif_idx < frames.len() {
+                    let frame = frames[self.gif_idx].clone();
+                    self.apply_viewer_pixels(ctx, frame);
+                }
+            }
+            return;
+        }
         if let Some((rgba, w, h)) = self.viewer_rgba.clone() {
             if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
                 let rotated = image::imageops::rotate270(&img);
@@ -815,6 +973,26 @@ impl PhotoApp {
 
     // Отражение открытого фото по горизонтали.
     fn flip_current(&mut self, ctx: &egui::Context) {
+        // Анимированный GIF: отражаются все кадры анимации.
+        if self.gif_frames.is_some() {
+            if let Some((frames, _)) = self.gif_frames.as_mut() {
+                for f in frames.iter_mut() {
+                    let r = image::imageops::flip_horizontal(f);
+                    *f = r;
+                }
+            }
+            if let Some(p) = self.viewer.clone() {
+                let e = self.transforms.entry(p).or_insert((0, false));
+                e.1 = !e.1;
+            }
+            if let Some((frames, _)) = self.gif_frames.as_ref() {
+                if self.gif_idx < frames.len() {
+                    let frame = frames[self.gif_idx].clone();
+                    self.apply_viewer_pixels(ctx, frame);
+                }
+            }
+            return;
+        }
         if let Some((rgba, w, h)) = self.viewer_rgba.clone() {
             if let Some(img) = image::RgbaImage::from_raw(w, h, rgba) {
                 let flipped = image::imageops::flip_horizontal(&img);
@@ -1011,6 +1189,21 @@ impl PhotoApp {
         }
     }
 
+    // «Пауза» (GIF-анимация): две вертикальные полоски.
+    fn draw_pause(painter: &egui::Painter, c: egui::Pos2) {
+        let rounding = egui::CornerRadius::same(1);
+        for dx in [-3.5f32, 3.5] {
+            painter.rect_filled(
+                egui::Rect::from_center_size(
+                    egui::pos2(c.x + dx, c.y),
+                    egui::vec2(3.0, 12.0),
+                ),
+                rounding,
+                egui::Color32::WHITE,
+            );
+        }
+    }
+
     // «Во весь экран»: четыре стрелки, расходящиеся наружу по диагоналям.
     fn draw_fullscreen(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke) {
         let d = 6.5;
@@ -1051,6 +1244,21 @@ impl PhotoApp {
         );
         // Чёрточка «i».
         painter.line_segment([egui::pos2(c.x, c.y - 1.5), egui::pos2(c.x, c.y + 4.0)], w);
+    }
+
+    // «Конвертировать»: две встречные стрелки — символ преобразования формата.
+    fn draw_convert(painter: &egui::Painter, c: egui::Pos2, w: egui::Stroke, color: egui::Color32) {
+        let w = egui::Stroke::new(w.width, color);
+        let y1 = c.y - 3.5;
+        let y2 = c.y + 3.5;
+        // Верхняя стрелка — вправо.
+        painter.line_segment([egui::pos2(c.x - 6.0, y1), egui::pos2(c.x + 6.0, y1)], w);
+        painter.line_segment([egui::pos2(c.x + 6.0, y1), egui::pos2(c.x + 2.5, y1 - 2.8)], w);
+        painter.line_segment([egui::pos2(c.x + 6.0, y1), egui::pos2(c.x + 2.5, y1 + 2.8)], w);
+        // Нижняя стрелка — влево.
+        painter.line_segment([egui::pos2(c.x - 6.0, y2), egui::pos2(c.x + 6.0, y2)], w);
+        painter.line_segment([egui::pos2(c.x - 6.0, y2), egui::pos2(c.x - 2.5, y2 - 2.8)], w);
+        painter.line_segment([egui::pos2(c.x - 6.0, y2), egui::pos2(c.x - 2.5, y2 + 2.8)], w);
     }
 
     // Кнопка «папка с плюсом»: рисуется фигурами (линиями) в том же стиле,
@@ -1098,6 +1306,8 @@ impl PhotoApp {
                     StatusKind::CopyNoPhoto => self.strings.copy_no_photo.to_string(),
                     StatusKind::DefaultSet => self.strings.default_done.to_string(),
                     StatusKind::DefaultFailed(e) => tpl(self.strings.default_failed, e.as_str()),
+                    StatusKind::ConvertSaved(p) => tpl(self.strings.convert_saved, p.as_str()),
+                    StatusKind::ConvertFailed(e) => tpl(self.strings.convert_failed, e.as_str()),
                 };
                 ui.label(text);
             } else {
@@ -1340,6 +1550,64 @@ impl PhotoApp {
         }
     }
 
+    // Сохраняет открытое фото в выбранном формате: диалог «Сохранить как»
+    // (имя файла и папка), затем конвертация в новый файл.
+    fn save_photo_as(&mut self, format: image::ImageFormat, label: &str) {
+        let src = match self.viewer.clone() {
+            Some(p) => p,
+            None => return,
+        };
+        let ext = match format {
+            image::ImageFormat::Jpeg => "jpg",
+            image::ImageFormat::WebP => "webp",
+            image::ImageFormat::Bmp => "bmp",
+            image::ImageFormat::Tiff => "tiff",
+            image::ImageFormat::Gif => "gif",
+            _ => "png",
+        };
+        let stem = src
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "photo".to_string());
+        let initial_name = format!("{}.{}", stem, ext);
+
+        // Диалог Windows «Сохранить как» (rfd): имя файла, папка и фильтр.
+        let dst = match rfd::FileDialog::new()
+            .set_title(self.strings.save_title)
+            .set_file_name(&initial_name)
+            .add_filter(label, &[ext])
+            .add_filter(self.strings.convert_all_files, &["*"])
+            .save_file()
+        {
+            Some(p) => p,
+            None => return, // диалог отменён
+        };
+
+        let img = match open_image(&src) {
+            Some(i) => i,
+            None => {
+                self.status = Some(StatusKind::OpenFailed(src.display().to_string()));
+                self.toast_message(tpl(self.strings.open_failed, src.display()));
+                return;
+            }
+        };
+        match convert_image(&img, &dst, format) {
+            Ok(()) => {
+                self.status = Some(StatusKind::ConvertSaved(dst.display().to_string()));
+                self.toast_message(tpl(self.strings.convert_saved, dst.display()));
+            }
+            Err(e) => {
+                self.status = Some(StatusKind::ConvertFailed(e.clone()));
+                self.toast_message(tpl(self.strings.convert_failed, e));
+            }
+        }
+    }
+
+    // Короткое сообщение внизу просмотрщика (исчезает через 5 секунд).
+    fn toast_message(&mut self, text: String) {
+        self.toast = Some((text, Instant::now() + Duration::from_secs(5)));
+    }
+
     fn show_viewer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let fullscreen = self.fullscreen;
         egui::Frame::new()
@@ -1419,6 +1687,21 @@ impl PhotoApp {
                         if r.clicked() {
                             self.info_open = !self.info_open;
                         }
+                        // Конвертация формата: две встречные стрелки; открытое
+                        // меню выбора формата — синяя иконка.
+                        let convert_color = if self.convert_open {
+                            ACCENT
+                        } else {
+                            egui::Color32::WHITE
+                        };
+                        let (r, c) = Self::icon_btn(ui, self.strings.convert_tip);
+                        Self::draw_convert(ui.painter(), c, w, convert_color);
+                        if r.clicked() {
+                            self.convert_open = !self.convert_open;
+                            if self.convert_open {
+                                self.info_open = false;
+                            }
+                        }
                         // Имя файла справа.
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             if let Some(p) = self.viewer.as_ref() {
@@ -1473,6 +1756,18 @@ impl PhotoApp {
                                 egui::Color32::from_gray(210),
                             );
                         }
+                        // Сообщение о конвертации (исчезает через 5 секунд).
+                        if let Some((msg, until)) = self.toast.clone() {
+                            if Instant::now() < until {
+                                ui.painter().text(
+                                    egui::pos2(area_rect.center().x, area_rect.bottom() - 44.0),
+                                    egui::Align2::CENTER_CENTER,
+                                    msg.as_str(),
+                                    egui::FontId::proportional(14.0),
+                                    egui::Color32::from_gray(210),
+                                );
+                            }
+                        }
                     }
                 } else {
                     ui.vertical_centered(|ui| {
@@ -1520,6 +1815,43 @@ impl PhotoApp {
                                 if icon(ui, "↻", self.strings.rotate).clicked() {
                                     self.rotate_current(ctx);
                                 }
+                                // Воспроизведение/пауза анимации GIF — только
+                                // для анимированных GIF, рядом с поворотом.
+                                // Иконки рисуются линиями (как в верхней
+                                // панели), а не символами шрифта.
+                                if self
+                                    .gif_frames
+                                    .as_ref()
+                                    .map(|(f, _)| f.len() > 1)
+                                    .unwrap_or(false)
+                                {
+                                    let tip = if self.gif_playing {
+                                        self.strings.gif_pause
+                                    } else {
+                                        self.strings.gif_play
+                                    };
+                                    let r = ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(" ")
+                                                    .color(egui::Color32::WHITE)
+                                                    .size(18.0),
+                                            )
+                                            .frame(true)
+                                            .min_size(egui::vec2(36.0, 30.0)),
+                                        )
+                                        .on_hover_text(tip);
+                                    let c = r.rect.center();
+                                    if self.gif_playing {
+                                        Self::draw_pause(ui.painter(), c);
+                                    } else {
+                                        Self::draw_play(ui.painter(), c, egui::Color32::WHITE);
+                                    }
+                                    if r.clicked() {
+                                        self.gif_playing = !self.gif_playing;
+                                        self.gif_frame_start = Instant::now();
+                                    }
+                                }
                                 if icon(ui, "⇄", self.strings.flip).clicked() {
                                     self.flip_current(ctx);
                                 }
@@ -1536,6 +1868,7 @@ impl eframe::App for PhotoApp {
         self.process_messages(&ctx);
         self.handle_hotkeys(&ctx);
         self.tick_slideshow();
+        self.tick_gif(&ctx);
 
         let fullscreen_mode = self.viewer.is_some() && self.fullscreen;
 
@@ -1638,6 +1971,45 @@ impl eframe::App for PhotoApp {
             });
         }
 
+        // Меню выбора формата для сохранения фото — справа сверху, под
+        // верхней панелью. Открывается кнопкой справа от «Инфо».
+        if self.convert_open && self.viewer.is_some() {
+            let area = egui::Area::new(egui::Id::unique("convert_menu"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, 12.0))
+                .order(egui::Order::Foreground);
+            area.show(&ctx, |ui| {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_gray(24))
+                    .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(80)))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::same(14))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.strong(self.strings.convert_title);
+                            ui.add_space(8.0);
+                            let formats: [(&str, image::ImageFormat); 6] = [
+                                ("PNG", image::ImageFormat::Png),
+                                ("JPG", image::ImageFormat::Jpeg),
+                                ("WEBP", image::ImageFormat::WebP),
+                                ("BMP", image::ImageFormat::Bmp),
+                                ("TIFF", image::ImageFormat::Tiff),
+                                ("GIF", image::ImageFormat::Gif),
+                            ];
+                            for (name, fmt) in formats {
+                                if ui.button(name).clicked() {
+                                    self.convert_open = false;
+                                    self.save_photo_as(fmt, name);
+                                }
+                            }
+                            ui.add_space(6.0);
+                            if ui.button(self.strings.close).clicked() {
+                                self.convert_open = false;
+                            }
+                        });
+                    });
+            });
+        }
+
         let hint_active = fullscreen_mode && Instant::now() < self.fs_hint_until;
         if self.scanning || self.slideshow || hint_active {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1666,6 +2038,71 @@ fn open_image(path: &Path) -> Option<image::DynamicImage> {
         return Some(image::DynamicImage::ImageRgba8(buf));
     }
     image::open(path).ok()
+}
+
+// Декодирует анимированный GIF покадрово. Крейт image уже склеивает кадры
+// с учётом метода утилизации, поэтому каждый кадр — полное изображение
+// в этот момент времени. Возвращает None, если в GIF меньше двух кадров
+// (такой файл открывается как обычное изображение).
+fn decode_gif_frames(path: &Path) -> Option<(Vec<image::RgbaImage>, Vec<u32>)> {
+    use image::AnimationDecoder;
+    let file = std::fs::File::open(path).ok()?;
+    let decoder = image::codecs::gif::GifDecoder::new(std::io::BufReader::new(file)).ok()?;
+    let mut frames: Vec<image::RgbaImage> = Vec::new();
+    let mut delays: Vec<u32> = Vec::new();
+    for frame in decoder.into_frames() {
+        let frame = frame.ok()?;
+        let delay = frame.delay();
+        frames.push(frame.into_buffer());
+        let (num, den) = delay.numer_denom_ms();
+        let ms = if den > 0 {
+            (num as u64 / den as u64) as u32
+        } else {
+            100
+        };
+        delays.push(ms.clamp(20, 5000));
+        if frames.len() >= MAX_GIF_FRAMES {
+            break;
+        }
+    }
+    if frames.len() < 2 {
+        return None;
+    }
+    Some((frames, delays))
+}
+
+// Конвертирует изображение в формат format и сохраняет новым файлом в dst.
+fn convert_image(img: &image::DynamicImage, dst: &Path, format: image::ImageFormat) -> Result<(), String> {
+    match format {
+        image::ImageFormat::Jpeg => {
+            // JPEG не поддерживает прозрачность — сохраняем плоский RGB.
+            let rgb = img.to_rgb8();
+            let flat = rgb.as_flat_samples();
+            image::save_buffer_with_format(
+                dst,
+                flat.samples,
+                rgb.width(),
+                rgb.height(),
+                image::ColorType::Rgb8,
+                format,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        _ => {
+            let rgba = img.to_rgba8();
+            let flat = rgba.as_flat_samples();
+            image::save_buffer_with_format(
+                dst,
+                flat.samples,
+                rgba.width(),
+                rgba.height(),
+                image::ColorType::Rgba8,
+                format,
+            )
+            .map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn file_name(p: &Path) -> String {

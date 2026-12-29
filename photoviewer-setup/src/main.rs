@@ -27,7 +27,7 @@ const APP_ICON: &[u8] = include_bytes!("../../photoviewer/icon.ico");
 const ICON_PNG: &[u8] = include_bytes!("../../photoviewer/icon.png");
 const APP_BIN: &str = "photoviewer.exe";
 const DISPLAY_NAME: &str = "Mapo";
-const VERSION: &str = "1.1.2";
+const VERSION: &str = "1.1.3";
 const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\PhotoViewer";
 
 const ACCENT: egui::Color32 = egui::Color32::from_rgb(86, 140, 255);
