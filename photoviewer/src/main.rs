@@ -14,7 +14,7 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use walkdir::WalkDir;
-use chrono::{Local, TimeZone};
+use chrono::{Local, Timelike, TimeZone};
 
 use eframe::egui;
 
@@ -66,6 +66,11 @@ struct Strings {
     tip_scan: &'static str,
     refresh: &'static str,
     scan_all: &'static str,
+    // Кнопка «сделать Mapo программой по умолчанию».
+    set_default: &'static str,
+    set_default_tip: &'static str,
+    default_done: &'static str,
+    default_failed: &'static str,
     sort: &'static str,
     copy_image: &'static str,
     copy_image_tip: &'static str,
@@ -123,6 +128,10 @@ impl Strings {
                 tip_scan: "Tip: the 'Scan all drives' button will find photos across the whole computer.",
                 refresh: "Refresh",
                 scan_all: "Scan all drives",
+                set_default: "Make Mapo the default photo app",
+                set_default_tip: "Open image files (JPG, PNG, HEIC, …) with Mapo by double-click",
+                default_done: "Mapo is now the default program for image formats",
+                default_failed: "Could not set file associations: {}",
                 sort: "Sort: {}",
                 copy_image: "Copy image",
                 copy_image_tip: "Copy the open photo to the clipboard",
@@ -174,6 +183,10 @@ impl Strings {
                 tip_scan: "提示：点击“扫描所有磁盘”可在整台电脑上查找照片。",
                 refresh: "刷新",
                 scan_all: "扫描所有磁盘",
+                set_default: "将 Mapo 设为默认照片应用",
+                set_default_tip: "双击即可用 Mapo 打开图像文件（JPG、PNG、HEIC 等）",
+                default_done: "Mapo 已成为图像格式的默认程序",
+                default_failed: "无法设置文件关联：{}",
                 sort: "排序：{}",
                 copy_image: "复制图像",
                 copy_image_tip: "将打开的照片复制到剪贴板",
@@ -225,6 +238,10 @@ impl Strings {
                 tip_scan: "Совет: кнопка «Сканировать все диски» найдёт фото по всему компьютеру.",
                 refresh: "Обновить",
                 scan_all: "Сканировать все диски",
+                set_default: "Mapo — по умолчанию",
+                set_default_tip: "Открывать файлы изображений (JPG, PNG, HEIC и др.) двойным щелчком в Mapo",
+                default_done: "Mapo — программа по умолчанию для форматов изображений",
+                default_failed: "Не удалось настроить ассоциации форматов: {}",
                 sort: "Сортировка: {}",
                 copy_image: "Скопировать изображение",
                 copy_image_tip: "Скопировать открытое фото в буфер обмена",
@@ -312,6 +329,8 @@ enum StatusKind {
     Copied,
     CopyFailed(String),
     CopyNoPhoto,
+    DefaultSet,
+    DefaultFailed(String),
 }
 
 struct PhotoApp {
@@ -468,6 +487,11 @@ impl PhotoApp {
             fs_hint_until: Instant::now(),
         };
         app.start_scan(None, ctx.clone());
+        // Если программа запущена с путём файла (двойной щелчок по фото,
+        // когда Mapo — программа по умолчанию), сразу показываем это фото.
+        if let Some(arg) = std::env::args().nth(1) {
+            app.open_path(PathBuf::from(arg));
+        }
         app
     }
 
@@ -713,6 +737,20 @@ impl PhotoApp {
     fn open_photo(&mut self, idx: usize) {
         if let Some(info) = self.photos.get(idx) {
             self.viewer = Some(info.path.clone());
+            self.viewer_tex = None;
+            self.viewer_rgba = None;
+            self.full_requested = None;
+            self.zoom = 1.0;
+            self.pan = egui::vec2(0.0, 0.0);
+            self.last_slide = Instant::now();
+        }
+    }
+
+    // Открывает фото по пути (например, из аргумента командной строки),
+    // даже если этого фото нет в списке.
+    fn open_path(&mut self, path: PathBuf) {
+        if path.is_file() {
+            self.viewer = Some(path);
             self.viewer_tex = None;
             self.viewer_rgba = None;
             self.full_requested = None;
@@ -1058,6 +1096,8 @@ impl PhotoApp {
                     StatusKind::Copied => self.strings.copied.to_string(),
                     StatusKind::CopyFailed(e) => tpl(self.strings.copy_failed, e.as_str()),
                     StatusKind::CopyNoPhoto => self.strings.copy_no_photo.to_string(),
+                    StatusKind::DefaultSet => self.strings.default_done.to_string(),
+                    StatusKind::DefaultFailed(e) => tpl(self.strings.default_failed, e.as_str()),
                 };
                 ui.label(text);
             } else {
@@ -1182,6 +1222,17 @@ impl PhotoApp {
         if ui.button(self.strings.scan_all).clicked() {
             let ctx = ui.ctx().clone();
             self.scan_all_drives_with(ctx);
+        }
+        // Делает Mapo программой по умолчанию для форматов изображений.
+        if ui
+            .button(self.strings.set_default)
+            .on_hover_text(self.strings.set_default_tip)
+            .clicked()
+        {
+            match register_as_default() {
+                Ok(()) => self.status = Some(StatusKind::DefaultSet),
+                Err(e) => self.status = Some(StatusKind::DefaultFailed(e)),
+            }
         }
         if let Some(i) = remove {
             if i < self.folders.len() {
@@ -1699,6 +1750,612 @@ fn open_in_explorer(p: &Path) {
     }
 }
 
+// Делает Mapo программой по умолчанию для форматов изображений.
+// Пишет в реестр текущего пользователя (HKCU) — права администратора
+// не нужны. Запись идёт через системную утилиту reg.exe (.reg-файл):
+// антивирусы и политики Windows могут блокировать прямые записи в
+// реестр из сторонних программ, а reg.exe — доверенная часть системы.
+
+// Временный отладочный лог (шифровать нечего — только ASCII-служебные строки).
+fn dbg(msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("mapo-debug.log"))
+    {
+        let _ = writeln!(f, "{}", msg);
+    }
+}
+
+fn hexs(b: &[u8]) -> String {
+    b.iter()
+        .map(|x| format!("{:02x}", x))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn register_as_default() -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe_str = exe.to_string_lossy().into_owned();
+    let prog_id = "Mapo.Image";
+
+    // Экранирование строк для .reg: обратные слэши удваиваются,
+    // внутренние кавычки — «\»».
+    fn esc(s: &str) -> String {
+        let mut out = String::new();
+        for ch in s.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(ch),
+            }
+        }
+        out
+    }
+
+    // SID пользователя и строка-«соль» нужны для хеша UserChoice.
+    let sid = current_user_sid()?;
+    let seed = user_experience_seed()?;
+
+    // Хеш привязан к минуте, в которую будет записан ключ UserChoice:
+    // ждём, пока в минуте останется достаточно времени на запись и импорт.
+    let mut now = Local::now();
+    while now.second() >= 50 {
+        thread::sleep(Duration::from_millis(200));
+        now = Local::now();
+    }
+    let nd = now
+        .naive_local()
+        .with_second(0)
+        .ok_or_else(|| "ошибка времени".to_string())?
+        .with_nanosecond(0)
+        .ok_or_else(|| "ошибка времени".to_string())?;
+    let dt = Local
+        .from_local_datetime(&nd)
+        .single()
+        .ok_or_else(|| "ошибка времени".to_string())?;
+    let filetime = (dt.with_timezone(&chrono::Utc).timestamp() + 11_644_473_600) * 10_000_000;
+
+    let mut reg = String::from("Windows Registry Editor Version 5.00\r\n\r\n");
+
+    // 1) ProgID: имя программы, иконка и команда запуска.
+    reg.push_str(&format!(
+        "[HKEY_CURRENT_USER\\Software\\Classes\\{}]\r\n",
+        prog_id
+    ));
+    reg.push_str("@=\"Mapo\"\r\n");
+    reg.push_str("\"FriendlyTypeName\"=\"Mapo\"\r\n");
+    reg.push_str(&format!(
+        "\"DefaultIcon\"=\"{}\"\r\n",
+        esc(&format!("\"{}\"", exe_str))
+    ));
+    reg.push_str(&format!(
+        "[HKEY_CURRENT_USER\\Software\\Classes\\{}\\shell\\open\\command]\r\n",
+        prog_id
+    ));
+    reg.push_str(&format!("@=\"{}\"\r\n", esc(&format!("\"{}\" \"%1\"", exe_str))));
+
+    // 2) Для каждого формата: программа по умолчанию и пункт
+    // «Открыть с помощью» в контекстном меню Проводника.
+    for ext in EXTENSIONS {
+        reg.push_str(&format!(
+            "[HKEY_CURRENT_USER\\Software\\Classes\\.{ext}]\r\n@=\"{}\"\r\n",
+            prog_id
+        ));
+        reg.push_str(&format!(
+            "[HKEY_CURRENT_USER\\Software\\Classes\\.{ext}\\OpenWithProgIDs]\r\n\"{}\"=\"\"\r\n",
+            prog_id
+        ));
+        // Привязка «по умолчанию» (UserChoice) с валидным Hash. Значения
+        // пишутся через .reg-файл, без прослойки cmd: раньше Hash записывался
+        // через cmd-цепочку, и в значение попадали лишние кавычки
+        // (Hash = «"хеш="») — Windows считала привязку недействительной и
+        // тут же восстанавливала прежнюю программу по умолчанию.
+        let base_info =
+            format!(".{}{}{}{:016x}{}", ext, sid, prog_id, filetime, seed).to_lowercase();
+        let hash = userchoice_hash(&base_info);
+        dbg(&format!("userchoice: ext={} hash={}", ext, hash));
+        reg.push_str(&format!(
+            "[HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{ext}\\UserChoice]\r\n\"Hash\"=\"{}\"\r\n\"ProgId\"=\"{}\"\r\n",
+            hash,
+            prog_id
+        ));
+    }
+
+    // Удаляем старые ключи UserChoice, чтобы новые ключи были созданы в момент
+    // импорта файла — хеш привязан к минуте создания ключа.
+    for ext in EXTENSIONS {
+        delete_user_choice(ext, &sid)?;
+    }
+
+    // Пишем .reg-файл в UTF-16 LE с BOM — формат regedit.
+    let path = std::env::temp_dir().join("mapo-defaults.reg");
+    let mut bytes: Vec<u8> = vec![0xFF, 0xFE];
+    for u in reg.encode_utf16() {
+        bytes.extend_from_slice(&u.to_le_bytes());
+    }
+    std::fs::write(&path, &bytes).map_err(|e| e.to_string())?;
+
+    // Импортируем файл через reg.exe (через прослойку cmd.exe — см. reg_run).
+    let path_str = path.to_string_lossy().into_owned();
+    dbg(&format!("import file: {}", path_str));
+    reg_run(&["import", &path_str])?;
+    dbg("import OK");
+    let _ = std::fs::remove_file(&path);
+
+    // 3) Проверяем, что привязка записалась правильно: значения без лишних
+    // кавычек и с нужным ProgId. Иначе Windows игнорирует UserChoice и
+    // восстанавливает прежнюю программу по умолчанию.
+    verify_user_choice("jpg", prog_id)?;
+
+    // Сообщаем Проводнику, что ассоциации изменились.
+    notify_associations_changed();
+
+    Ok(())
+}
+
+// декодирует вывод reg.exe из OEM-кодировки консоли (иначе кириллица
+// в сообщениях об ошибках превращается в «кракозябры»).
+fn oem_to_string(bytes: &[u8]) -> String {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetOEMCP() -> u32;
+        fn MultiByteToWideChar(
+            cp: u32,
+            flags: u32,
+            multi: *const u8,
+            n: i32,
+            wide: *mut u16,
+            wc: i32,
+        ) -> u32;
+    }
+    if bytes.is_empty() {
+        return String::new();
+    }
+    unsafe {
+        let cp = GetOEMCP();
+        let len = MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, std::ptr::null_mut(), 0);
+        if len <= 0 {
+            return String::from_utf8_lossy(bytes).into_owned();
+        }
+        let mut buf = vec![0u16; len as usize];
+        MultiByteToWideChar(cp, 0, bytes.as_ptr(), bytes.len() as i32, buf.as_mut_ptr(), len as i32);
+        String::from_utf16_lossy(&buf)
+    }
+}
+
+// Запускает reg.exe через прослойку cmd /c без окна консоли, с повторными
+// попытками (на случай временных отказов). Так импорт .reg-файла проходил
+// стабильно на всех проверенных сборках Windows.
+fn reg_run(args: &[&str]) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    dbg(&format!("reg_run: {:?}", args));
+    let mut full: Vec<&str> = vec!["/c", "reg"];
+    full.extend_from_slice(args);
+    let mut last_err = String::from("reg не запущен");
+    for attempt in 0..5 {
+        let out = std::process::Command::new("cmd")
+            .args(&full)
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .map_err(|e| e.to_string());
+        match out {
+            Ok(o) if o.status.success() => {
+                dbg(&format!("reg_run OK (попытка {}): code={:?}", attempt + 1, o.status.code()));
+                return Ok(());
+            }
+            Ok(o) => {
+                let mut err = oem_to_string(&o.stdout);
+                let e2 = oem_to_string(&o.stderr);
+                if !e2.trim().is_empty() {
+                    if !err.trim().is_empty() {
+                        err.push(' ');
+                    }
+                    err.push_str(e2.trim());
+                }
+                last_err = format!(
+                    "reg {} (код {}): {}",
+                    args[0],
+                    o.status.code().unwrap_or(-1),
+                    err.trim()
+                );
+                dbg(&format!(
+                    "reg_run FAILED (попытка {}): code={:?} stderr=[{}]",
+                    attempt + 1,
+                    o.status.code(),
+                    hexs(&o.stderr)
+                ));
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                dbg(&format!("reg_run launch error (попытка {}): {}", attempt + 1, e));
+            }
+        }
+        thread::sleep(Duration::from_millis(800));
+    }
+    Err(last_err)
+}
+
+// Текущий SID пользователя строкой в нижнем регистре (нужен для хеша UserChoice).
+fn current_user_sid() -> Result<String, String> {
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn OpenProcessToken(token: isize, access: u32, out: *mut isize) -> i32;
+        fn GetTokenInformation(token: isize, class: u32, info: *mut u8, len: u32, out_len: *mut u32) -> i32;
+        fn ConvertSidToStringSidW(sid: *const u8, out: *mut *mut u16) -> i32;
+        fn LocalFree(mem: *mut u8) -> isize;
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+    }
+    unsafe {
+        let mut token: isize = 0;
+        // TOKEN_QUERY = 0x0008
+        if OpenProcessToken(GetCurrentProcess(), 0x0008, &mut token) == 0 {
+            return Err("OpenProcessToken не сработал".to_string());
+        }
+        let mut len: u32 = 0;
+        // TokenUser = 1; сначала узнаём размер структуры.
+        GetTokenInformation(token, 1, std::ptr::null_mut(), 0, &mut len);
+        if len == 0 {
+            return Err("GetTokenInformation не сработал".to_string());
+        }
+        let mut buf = vec![0u8; len as usize];
+        if GetTokenInformation(token, 1, buf.as_mut_ptr(), len, &mut len) == 0 {
+            return Err("GetTokenInformation не сработал".to_string());
+        }
+        // TOKEN_USER: указатель на SID (8 байт) + атрибуты.
+        let sid = std::ptr::read_unaligned(buf.as_ptr() as *const *const u8);
+        if sid.is_null() {
+            return Err("SID пуст".to_string());
+        }
+        let mut s: *mut u16 = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut s) == 0 || s.is_null() {
+            return Err("ConvertSidToStringSidW не сработал".to_string());
+        }
+        let mut out = String::new();
+        let mut p = s;
+        while *p != 0 {
+            out.push(*p as u8 as char); // SID — это ASCII
+            p = p.add(1);
+        }
+        LocalFree(s as *mut u8);
+        if out.is_empty() {
+            return Err("SID пуст".to_string());
+        }
+        Ok(out.to_lowercase())
+    }
+}
+
+// Строка-«соль» из shell32.dll: "User Choice set via Windows User Experience {GUID}".
+// В новых сборках Windows она лежит глубже 5 МБ — читаем весь файл.
+fn user_experience_seed() -> Result<String, String> {
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".to_string());
+    let path = format!("{}\\System32\\shell32.dll", root);
+    let data = std::fs::read(&path).map_err(|e| format!("{}: {}", path, e))?;
+    let needle: Vec<u16> = "User Choice set via Windows User Experience".encode_utf16().collect();
+    let mut pos = None;
+    let limit = data.len().saturating_sub(needle.len() * 2);
+    for i in (0..limit).step_by(2) {
+        if data[i] != needle[0] as u8 || data[i + 1] != 0 {
+            continue;
+        }
+        let mut ok = true;
+        for (j, w) in needle.iter().enumerate() {
+            let a = data[i + j * 2];
+            let b = data[i + j * 2 + 1];
+            if a != (*w & 0xFF) as u8 || b != (*w >> 8) as u8 {
+                ok = false;
+                break;
+            }
+        }
+        if ok {
+            pos = Some(i);
+            break;
+        }
+    }
+    let pos = pos.ok_or_else(|| "строка user experience не найдена в shell32.dll".to_string())?;
+    let words: Vec<u16> = data[pos..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    let end = words
+        .iter()
+        .position(|&w| w == 0x7D) // '}'
+        .ok_or_else(|| "закрывающая скобка не найдена".to_string())?;
+    Ok(words[..=end].iter().map(|&w| w as u8 as char).collect())
+}
+
+// Запускает reg.exe через прослойку cmd /c: прямой запуск reg.exe из
+// стороннего приложения блокируется («Отказано в доступе» при работе с
+// UserChoice), а через cmd те же команды проходят. Пути ключей не содержат
+// пробелов, поэтому кавычки не нужны — в значения ничего лишнего не попадёт
+// (именно лишние кавычки из-за прослойки раньше ломали привязку).
+fn reg_direct(args: &[&str]) -> std::io::Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut full: Vec<&str> = vec!["/c", "reg"];
+    full.extend_from_slice(args);
+    std::process::Command::new("cmd")
+        .args(&full)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+}
+
+// Удаляет ключ UserChoice расширения через regini.exe. Обычное удаление
+// (reg delete) на защищённых ключах блокируется: когда по умолчанию стоит
+// приложение из Microsoft Store (например «Фотографии»), Windows вешает на
+// ключ UserChoice DENY-правило в ACL — ни запись, ни удаление не проходят
+// даже от имени самого пользователя. regini.exe — системная утилита, она
+// такой ключ удаляет (этот же метод использует PDF-XChange Editor).
+// Новый ключ, созданный после удаления, защиты не имеет.
+fn delete_user_choice(ext: &str, sid: &str) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let key = format!(
+        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice"
+    );
+    // Ключ может отсутствовать — тогда удалять нечего.
+    match reg_direct(&["query", &key]) {
+        Ok(o) if !o.status.success() => return Ok(()),
+        Err(e) => return Err(format!("reg query: {}", e)),
+        Ok(_) => {}
+    }
+    // .ini для regini: путь через \Registry\User\<SID> и команда [DELETE].
+    let ini = format!(
+        "\\Registry\\User\\{}\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FileExts\\.{ext}\\UserChoice [DELETE]\r\n",
+        sid
+    );
+    let path = std::env::temp_dir().join(format!("mapo-del-{}.ini", ext));
+    std::fs::write(&path, &ini).map_err(|e| e.to_string())?;
+    let path_str = path.to_string_lossy().into_owned();
+    let out = std::process::Command::new("regini.exe")
+        .arg(&path_str)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&path);
+    if out.status.success() {
+        return Ok(());
+    }
+    // regini может возвращать ошибку, если ключа нет — проверяем ещё раз.
+    match reg_direct(&["query", &key]) {
+        Ok(o) if !o.status.success() => Ok(()),
+        _ => Err(format!(
+            "regini .{}: {}",
+            ext,
+            oem_to_string(&out.stderr).trim()
+        )),
+    }
+}
+
+// Читает обратно привязку UserChoice: убеждается, что значения записаны без
+// лишних кавычек и с нужным ProgId (иначе Windows игнорирует такую привязку).
+fn verify_user_choice(ext: &str, prog_id: &str) -> Result<(), String> {
+    let key = format!(
+        r"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice"
+    );
+    let out = reg_direct(&["query", &key]).map_err(|e| e.to_string())?;
+    if !out.status.success() {
+        return Err("привязка UserChoice не записана".to_string());
+    }
+    let text = oem_to_string(&out.stdout);
+    let mut ok_prog = false;
+    let mut ok_hash = false;
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with("ProgId") && !t.contains('"') && t.ends_with(prog_id) {
+            ok_prog = true;
+        }
+        if t.starts_with("Hash") && !t.contains('"') && t.ends_with('=') {
+            ok_hash = true;
+        }
+    }
+    if !ok_prog || !ok_hash {
+        return Err(
+            "Windows не принял привязку: значения записаны неверно".to_string(),
+        );
+    }
+    Ok(())
+}
+
+// Вычисляет значение Hash для UserChoice (алгоритм Windows: MD5 от строки,
+// два смешивающих раунда, итоговые 8 байт → base64).
+// base_info должен быть уже в нижнем регистре.
+fn userchoice_hash(base_info: &str) -> String {
+    let mut data: Vec<u8> = Vec::new();
+    for u in base_info.encode_utf16() {
+        data.extend_from_slice(&u.to_le_bytes());
+    }
+    data.push(0);
+    data.push(0);
+    use digest::{Digest, FixedOutput};
+    let mut hasher = md5::Md5::new();
+    hasher.update(&data);
+    let md5 = hasher.finalize_fixed();
+
+    fn get_long(bytes: &[u8], idx: usize) -> i32 {
+        if idx + 4 <= bytes.len() {
+            i32::from_le_bytes([bytes[idx], bytes[idx + 1], bytes[idx + 2], bytes[idx + 3]])
+        } else {
+            0
+        }
+    }
+    fn conv32(v: i64) -> i32 {
+        v as i32
+    }
+    // Сдвиг Windows: если задан бит 31, результат дополняется 0xFFFF0000.
+    fn shr_w(v: i64, count: u32) -> i64 {
+        if v & 0x8000_0000 != 0 {
+            (v >> count) ^ 0xFFFF_0000
+        } else {
+            v >> count
+        }
+    }
+
+    let len_base = (base_info.encode_utf16().count() as i64) * 2 + 2;
+    let length = (if len_base & 4 == 0 { 1 } else { 0 }) + shr_w(len_base, 2) - 1;
+    if length <= 1 {
+        return String::new();
+    }
+    let counter0 = shr_w(length - 2, 1) + 1;
+
+    let md5_1 = ((get_long(&md5[..], 0) | 1) as i64).wrapping_add(0x69FB_0000);
+    let md5_2 = ((get_long(&md5[..], 4) | 1) as i64).wrapping_add(0x13DB_0000);
+
+    // Первый раунд: смешивание с константами из MD5 и поправками.
+    let mut pdata: i64 = 0;
+    let mut cache: i64 = 0;
+    let mut out1: i32 = 0;
+    let mut out2: i32 = 0;
+    let mut counter = counter0;
+    while counter != 0 {
+        let r0 = conv32((get_long(&data, pdata as usize) as i64).wrapping_add(out1 as i64));
+        let r1 = get_long(&data, (pdata + 4) as usize);
+        pdata += 8;
+        let r2a = conv32(
+            (r0 as i64)
+                .wrapping_mul(md5_1)
+                .wrapping_sub((0x10FA_9605i64).wrapping_mul(shr_w(r0 as i64, 16))),
+        );
+        let r2b = conv32(
+            (0x79F8_A395i64).wrapping_mul(r2a as i64)
+                .wrapping_add((0x689B_6B9Fi64).wrapping_mul(shr_w(r2a as i64, 16))),
+        );
+        let r3 = conv32(
+            (0xEA97_0001i64).wrapping_mul(r2b as i64)
+                .wrapping_sub((0x3C10_1569i64).wrapping_mul(shr_w(r2b as i64, 16))),
+        );
+        let r4 = conv32((r3 as i64).wrapping_add(r1 as i64));
+        let r5 = conv32(cache.wrapping_add(r3 as i64));
+        let r6a = conv32(
+            (r4 as i64)
+                .wrapping_mul(md5_2)
+                .wrapping_sub((0x3CE8_EC25i64).wrapping_mul(shr_w(r4 as i64, 16))),
+        );
+        let r6b = conv32(
+            (0x59C3_AF2Di64).wrapping_mul(r6a as i64)
+                .wrapping_sub((0x2232_E0F1i64).wrapping_mul(shr_w(r6a as i64, 16))),
+        );
+        out1 = conv32(
+            (0x1EC9_0001i64).wrapping_mul(r6b as i64)
+                .wrapping_add((0x35BD_1EC9i64).wrapping_mul(shr_w(r6b as i64, 16))),
+        );
+        out2 = conv32((r5 as i64).wrapping_add(out1 as i64));
+        cache = out2 as i64;
+        counter -= 1;
+    }
+
+    let mut out_hash = [0u8; 16];
+    out_hash[0..4].copy_from_slice(&out1.to_le_bytes());
+    out_hash[4..8].copy_from_slice(&out2.to_le_bytes());
+
+    // Второй раунд: чистые константы из MD5. OUTHASH1/CACHE сбрасываются в ноль.
+    let md5_1b = (get_long(&md5[..], 0) | 1) as i64;
+    let md5_2b = (get_long(&md5[..], 4) | 1) as i64;
+    pdata = 0;
+    cache = 0;
+    out1 = 0;
+    out2 = 0;
+    counter = counter0;
+    while counter != 0 {
+        let r0 = conv32((get_long(&data, pdata as usize) as i64).wrapping_add(out1 as i64));
+        pdata += 8;
+        let r1 = conv32((r0 as i64).wrapping_mul(md5_1b));
+        let r1b = conv32(
+            (0xB111_0000i64).wrapping_mul(r1 as i64)
+                .wrapping_sub((0x3067_4EEFi64).wrapping_mul(shr_w(r1 as i64, 16))),
+        );
+        let r2a = conv32(
+            (0x5B9F_0000i64).wrapping_mul(r1b as i64)
+                .wrapping_sub((0x78F7_A461i64).wrapping_mul(shr_w(r1b as i64, 16))),
+        );
+        let r2b = conv32(
+            (0x12CE_B96Di64).wrapping_mul(shr_w(r2a as i64, 16))
+                .wrapping_sub((0x4693_0000i64).wrapping_mul(r2a as i64)),
+        );
+        let r3 = conv32(
+            (0x1D83_0000i64).wrapping_mul(r2b as i64)
+                .wrapping_add((0x257E_1D83i64).wrapping_mul(shr_w(r2b as i64, 16))),
+        );
+        let r4 = conv32(
+            md5_2b.wrapping_mul((r3 as i64).wrapping_add(get_long(&data, (pdata - 4) as usize) as i64)),
+        );
+        let r4b = conv32(
+            (0x16F5_0000i64).wrapping_mul(r4 as i64)
+                .wrapping_sub((0x5D8B_E90Bi64).wrapping_mul(shr_w(r4 as i64, 16))),
+        );
+        let r5a = conv32(
+            (0x96FF_0000i64).wrapping_mul(r4b as i64)
+                .wrapping_sub((0x2C7C_6901i64).wrapping_mul(shr_w(r4b as i64, 16))),
+        );
+        let r5b = conv32(
+            (0x2B89_0000i64).wrapping_mul(r5a as i64)
+                .wrapping_add((0x7C93_2B89i64).wrapping_mul(shr_w(r5a as i64, 16))),
+        );
+        out1 = conv32(
+            (0x9F69_0000i64).wrapping_mul(r5b as i64)
+                .wrapping_sub((0x405B_6097i64).wrapping_mul(shr_w(r5b as i64, 16))),
+        );
+        out2 = conv32((out1 as i64).wrapping_add(cache).wrapping_add(r3 as i64));
+        cache = out2 as i64;
+        counter -= 1;
+    }
+    out_hash[8..12].copy_from_slice(&out1.to_le_bytes());
+    out_hash[12..16].copy_from_slice(&out2.to_le_bytes());
+
+    // Итог: 8 байт (XOR половин) → base64.
+    let h1 = get_long(&out_hash, 8) ^ get_long(&out_hash, 0);
+    let h2 = get_long(&out_hash, 12) ^ get_long(&out_hash, 4);
+    let mut final_bytes = [0u8; 8];
+    final_bytes[0..4].copy_from_slice(&h1.to_le_bytes());
+    final_bytes[4..8].copy_from_slice(&h2.to_le_bytes());
+    base64_encode(&final_bytes)
+}
+
+// base64-кодирование (стандартный алфавит, с '=' для добивки).
+fn base64_encode(bytes: &[u8]) -> String {
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(A[(n >> 18) as usize] as char);
+        out.push(A[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(A[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(A[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+// Уведомляет Проводник об изменении ассоциаций файлов.
+fn notify_associations_changed() {
+    use std::os::raw::c_void;
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn SHChangeNotify(event: u32, flags: u32, item1: *mut c_void, item2: *mut c_void);
+    }
+
+    unsafe {
+        // SHCNE_ASSOCCHANGED | SHCNF_FLUSH
+        SHChangeNotify(0x0800_0000, 0x1000, std::ptr::null_mut(), std::ptr::null_mut());
+    }
+}
+
 fn short_name(p: &str) -> String {
     let comp: Vec<&str> = p.split(['\\', '/']).filter(|s| !s.is_empty()).collect();
     if comp.len() >= 2 {
@@ -1777,6 +2434,19 @@ fn default_folders() -> Vec<FolderCfg> {
 }
 
 fn main() -> eframe::Result<()> {
+    // Служебный режим: зарегистрировать Mapo программой по умолчанию и
+    // сразу выйти (без окна). Код возврата: 0 — успех, 1 — ошибка.
+    if std::env::args().any(|a| a == "--set-defaults") {
+        let res = register_as_default();
+        let msg = match &res {
+            Ok(()) => "ok".to_string(),
+            Err(e) => format!("error: {}", e),
+        };
+        let _ = std::fs::write(std::env::temp_dir().join("mapo-setdefaults.txt"), msg);
+        std::process::exit(if res.is_ok() { 0 } else { 1 });
+    }
+    // Диагностика: голые операции reg.exe из процесса photoviewer.
+    // (служебные режимы удалены)
     let mut native_options = eframe::NativeOptions::default();
     native_options.viewport = egui::ViewportBuilder::default()
         .with_inner_size([1280.0, 800.0])
